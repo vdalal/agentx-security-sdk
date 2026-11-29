@@ -2877,6 +2877,27 @@ def posture_coverage(path=None):
     return out
 
 
+def retention_dropped_row(cursor):
+    """The `ledger_retention` row's `(rows_dropped,)`, or None when the ledger has no counter table.
+
+    No table is the one failure that means something exact: `init_db` creates it, so a ledger
+    another process wrote can lack it while reading perfectly, and such a ledger was never pruned
+    by this code. Every other failure (a damaged table, a missing column) raises, so the caller's
+    own handler reports the ledger unreadable: a counter nobody could read is never reported as
+    "nothing was removed". The audit inventory, its per-call view and `agentx audit`'s UNFAMILIAR
+    section read the counter through this, so their answers agree. `get_retention_status` reads it
+    separately, with two time columns, for the trimmed note's limits; that note prints from the
+    inventory's answer whether or not the status could be read.
+    """
+    try:
+        cursor.execute("SELECT rows_dropped FROM ledger_retention WHERE id = 1")
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e).lower():
+            return None
+        raise
+    return cursor.fetchone()
+
+
 def get_call_inventory(path=None, limit=25):
     """P-92: what the agent DID, aggregated per tool. Never raises; returns a dict.
 
@@ -3145,12 +3166,10 @@ def get_call_inventory(path=None, limit=25):
             # counter table at all, which has never been pruned, so None is exact rather than a
             # fallback guess. (Written as two nested handlers first; the outer one was
             # unreachable, which is a branch nobody can test and everybody later has to reason
-            # about.)
-            try:
-                cursor.execute("SELECT rows_dropped FROM ledger_retention WHERE id = 1")
-                dropped_row = cursor.fetchone()
-            except Exception:
-                dropped_row = None
+            # about.) Since feat/drift-demo the one case is exactly that one: any other failure
+            # reading the counter (a damaged table) raises to the handler below and the ledger
+            # reads as unreadable, never as untrimmed (`retention_dropped_row`).
+            dropped_row = retention_dropped_row(cursor)
 
             # 🔴 COUNTED OVER THE WHOLE LEDGER, AND EVERY CALLER MUST USE THIS RATHER THAN
             # SUMMING THE `tools` LIST. That sum is the defect this whole reader keeps
@@ -4097,12 +4116,9 @@ def get_call_log(path=None, limit=50, offset=0, include_ours=True):
             # Guarded separately from the read above for the sibling's reason:
             # `ledger_retention` is created by init_db, so pointing this at ANOTHER
             # process's ledger can raise "no such table" on a file that reads perfectly, and
-            # a missing counter table is not an unreadable ledger.
-            try:
-                cursor.execute("SELECT rows_dropped FROM ledger_retention WHERE id = 1")
-                dropped_row = cursor.fetchone()
-            except Exception:
-                dropped_row = None
+            # a missing counter table is not an unreadable ledger. Any other failure reading
+            # the counter raises to the handler below (`retention_dropped_row`).
+            dropped_row = retention_dropped_row(cursor)
 
             # `id` is the tie-break, and it is load-bearing rather than tidy: `timestamp` is
             # a REAL, so two calls inside one clock tick come back in whatever order SQLite

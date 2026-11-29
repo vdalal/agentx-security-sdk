@@ -198,7 +198,7 @@ def run_audit_example():
     print("")
     print("   Run it from this folder, or you will read a different ledger. You get a")
     print("   table of every tool above and what it touched, printed directly above the")
-    print("   list of what the built-in floor watches for. Read the two together:")
+    print("   list of what the built-in checks watch for. Read the two together:")
     # 🔴 SAY THE COUNT DIFFERENCE ON SCREEN, NOT IN A SOURCE COMMENT. This was first written
     # into the `#` header above, which only somebody reading the file ever sees. The person who
     # RUNS this counts five calls here and then finds four in the table, with nothing on either

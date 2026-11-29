@@ -4005,7 +4005,9 @@ def _print_concentration(novelty):
     # Counted over the developer's OWN rows, both halves. `inventory["total_calls"]` on the
     # line above includes our demo's, so dividing one by the other would produce a share of
     # a different population -- and on the first run of the ladder a share of mostly us.
-    print("  Mostly one tool: %s ran %s of your %s."
+    # "Busiest", never "Mostly": the line prints from a 40% share (db._CONCENTRATION_SHARE), and
+    # "mostly" would claim more than half.
+    print("  Busiest tool: %s ran %s of your %s."
           % (novelty["busiest"], f"{novelty['busiest_calls']:,}",
              _plural(novelty["total_calls"], "call")))
 
@@ -4948,6 +4950,7 @@ def _audit_json_payload(db_module, opts, inventory=None, log=None):
             # which is where the ambiguity lives.
             "written_by_agentx": row["ours"],
         } for row in log["rows"]]
+        _add_unfamiliar(payload, db_module, opts)
         return payload
 
     payload["tools"] = [{
@@ -4990,7 +4993,43 @@ def _audit_json_payload(db_module, opts, inventory=None, log=None):
         # word -- `totals.observed`, `totals.observed_excluding_ours`, and this.
         "observed_excluding_ours": row["observed"],
     } for row in inventory["tools"]]
+    _add_unfamiliar(payload, db_module, opts)
     return payload
+
+
+def _add_unfamiliar(payload, db_module, opts=None):
+    """The UNFAMILIAR section as data, on both views, so a script or CI job reading
+    `agentx audit --json` sees what the screen sees, and a little more. Times in UTC like the rest
+    of the document. `null` when the record could not be read. `agents` lists every agent with
+    calls in the window, each with its earlier calls and whether it was `checked` (20 or more
+    earlier calls); the screen leaves the section out when no agent has any earlier call and the
+    record was never trimmed, and this list still says why (`earlier_calls: 0`, `covers_all`).
+    `--with-demo` counts our demo and example rows here too, as it does on the screen."""
+    try:
+        from .baseline import find_unfamiliar, MIN_CALLS_FOR_BASELINE, DEFAULT_RECENT_DAYS
+        u = find_unfamiliar(db_module.DB_PATH, include_ours=bool((opts or {}).get("with_demo")))
+    except Exception:
+        payload["unfamiliar"] = None
+        return
+    if not u.get("readable", True):
+        payload["unfamiliar"] = None
+        return
+    payload["unfamiliar"] = {
+        "since": _iso(u["since"]),
+        "days": DEFAULT_RECENT_DAYS,
+        "min_earlier_calls": MIN_CALLS_FOR_BASELINE,
+        "covers_all": u.get("covers_all", True),
+        "blocked": False,
+        "agents": [{
+            "agent": a["agent"],
+            "earlier_calls": a["history_calls"],
+            "recent_calls": a["recent_calls"],
+            "checked": a["enough_history"],
+            "findings": [{"kind": f["kind"], "tool": f["tool"], "detail": f["detail"],
+                          "before": f["before"], "calls": f["calls"], "first": _iso(f["first"])}
+                         for f in a["findings"]],
+        } for a in u["agents"]],
+    }
 
 
 _ROSTER_NAMES_SHOWN = 8
@@ -5884,9 +5923,11 @@ def _record_footer():
                 return "Tamper check passed: nothing recorded yet. Details: %s --record" % _audit_cmd()
             when = datetime.fromtimestamp(v["head_at"]).strftime("%Y-%m-%d %H:%M") if v.get(
                 "head_at") else "?"
-            return ("Tamper check passed: no change outside AgentX's journal was found in %s "
+            # "entries", not "changes": the sentence used "change" for both the edit it looks for
+            # and the rows it counts, and "journal" is our word. The claim stays "was found".
+            return ("Tamper check passed: no edit made outside AgentX was found in %s "
                     "(the latest, ledger:%s:%s, %s). Details: %s --record"
-                    % ("its 1 change" if n == 1 else "its %s changes" % format(n, ","), n,
+                    % ("its 1 entry" if n == 1 else "its %s entries" % format(n, ","), n,
                        (v["head_link"] or "")[:12], when, _audit_cmd()))
         return ("🚨 This ledger was %s: %s. Details: %s --record"
                 % (_RECORD_WARNING, _record_problem_line(v), _audit_cmd()))
@@ -6438,12 +6479,17 @@ def _execute_audit_screen(args=None):
             retention = get_retention_status()
         except Exception:
             retention = None
-        if retention:
-            print("  ⚠️  This ledger has been trimmed, so the counts below describe what was")
-            print("      KEPT, not everything your agent has ever done. It keeps the last")
-            print("      %d days or %s records."
-                  % (retention['current_max_age_days'], f"{retention['current_max_rows']:,}"))
-            print("")
+        # Printed whenever the counter says the ledger was trimmed, not only when the retention
+        # status could also be read: the UNFAMILIAR section below relies on this note (it has none
+        # of its own), and a status read that failed (a counter table from another process, without
+        # its two time columns) left a trimmed ledger with no word of it (code review, round 5).
+        # The limits fall back to this build's own constants.
+        days = retention["current_max_age_days"] if retention else db_module._RETENTION_DAYS
+        rows = retention["current_max_rows"] if retention else db_module._RETENTION_MAX_ROWS
+        print("  ⚠️  This ledger has been trimmed, so the counts below describe what was")
+        print("      KEPT, not everything your agent has ever done. It keeps the last")
+        print("      %d days or %s records." % (days, f"{rows:,}"))
+        print("")
 
     # --- P-112: WHAT IS NEW SINCE THEY LAST LOOKED --------------------------------------
     # The reason to come BACK. Everything below this block is a standing description of the
@@ -7036,6 +7082,15 @@ def _execute_audit_screen(args=None):
     # screen is the one place we get their attention at all. `posture_coverage()` stays for
     # --json and for anyone debugging a ledger; it just no longer costs the default screen a
     # sentence about a migration.
+    # WHAT CHANGED: each agent's calls in the last week against its calls before (drift after a
+    # model or prompt change). Silent on a ledger with no history before the date. Never allowed
+    # to take the screen down: a fault here costs this section, not the rules below it.
+    try:
+        from .baseline import find_unfamiliar
+        # `--with-demo` counts our demo and example rows here as on the rest of the screen.
+        _print_unfamiliar(find_unfamiliar(db_module.DB_PATH, include_ours=bool(opts.get("with_demo"))))
+    except Exception:
+        pass
     # 🔴 PROPOSED RULES BELONG ON *THIS* SCREEN, AND A FOUNDER WALK IS WHAT PROVED IT. They
     # were wired only into `agentx insights`, which RETURNS EARLY when nothing has been
     # blocked -- so a developer running audit-first, whose agent never tripped a policy, saw
@@ -7129,6 +7184,17 @@ def _execute_audit_screen(args=None):
             print("  Add %s:  agentx adopt <#>" % ("another" if _armed_lines else "one"))
             if _eg:
                 print("     (e.g. agentx adopt %s)" % _eg)
+            # What adopting does, said once under the command rather than on every proposal:
+            # "Mark every call ... as matching this rule" never said what matching leads to. The
+            # words are `_rule_armed_clause`'s, the one place insights, adopt and review read.
+            # Keyless only: with a key or a gateway the list already ends with the one line
+            # saying a gateway judges each rule, and a second gateway sentence says it twice.
+            try:
+                _keyless_here = _is_keyless_context()
+            except Exception:
+                _keyless_here = False
+            if _keyless_here:
+                print(_wrap("Once added, %s." % _rule_armed_clause(here_only=True), "  "))
         print("")
     # 🔴 A WITHHELD PROPOSAL IS SAID, IN THE PROPOSAL'S PLACE. The harvester no longer proposes
     # a rule for a tool whose row carries nothing a rule could key on (no recorded magnitude,
@@ -7509,7 +7575,7 @@ def _execute_audit_screen(args=None):
         #
         # The join it exists for is unchanged: they hold what we watch for against the table
         # of what their agent actually ran, and notice `refund_customer` is not on our side.
-        _print_wrapped("The built-in floor watches for: %s."
+        _print_wrapped("The built-in checks watch for: %s."
                        % _joined_phrase([why for _name, why in coverage]))
         # Your own rules arm more than the built-in floor, and the line below called the list
         # closed over them: with a team's rule in the policies file, the screen said anything
@@ -7570,7 +7636,8 @@ def _execute_audit_screen(args=None):
             # reader is NOT, because their gateway sees more than this screen can. Deleting
             # the line would have dropped the guarantee with the wording. Same fact, said
             # the way the keyed arm above says it.
-            print("  That is the whole list. Anything it does not cover runs unchecked.")
+            # "they": the line above now says "The built-in checks", plural.
+            print("  That is the whole list. Anything they do not cover runs unchecked.")
 
     # 🔴 THE HONEST LIMIT OF THIS SCREEN, and the only CTA that can name what to do about it.
     # Every row above is a tool the developer ALREADY wrapped -- that is how we saw it. So a
@@ -8842,7 +8909,7 @@ def _is_keyless_context():
 _RULE_WHEN = "within a few minutes"
 
 
-def _rule_armed_clause(plural=False):
+def _rule_armed_clause(plural=False, here_only=False):
     """When a just-added rule actually starts firing, in one line.
 
     🔴 EXTRACTED BECAUSE THE "SHARED" MESSAGE COVERED TWO OF THREE PATHS. `_print_rule_adopted`
@@ -8881,8 +8948,18 @@ def _rule_armed_clause(plural=False):
     # ever. The sentence names the build and says to upgrade rather than promise either.
     # `_RULE_WHEN` is the one place the timing lives; six screens used to carry a copy.
     if _is_keyless_context():
-        clause = ("%s %s matched and recorded here, never blocked; a gateway that reads this "
-                  "file enforces %s %s" % (subj, "are" if plural else "is", obj, _RULE_WHEN))
+        here = "%s %s matched and recorded here, never blocked" % (subj, "are" if plural else "is")
+        # `here_only`: the audit screen's proposals, where a keyless reader has no gateway and
+        # the screen names none (its keyless polarity test); the gateway half is for the
+        # adopt, insights and review screens.
+        if here_only:
+            # The MCP condition below is the half that stops this reading as protection; the
+            # audit screen prints this form only off the MCP door today, and keeps it if that moves.
+            if MCP_ENTRY:
+                here += ("; the MCP proxy matches %s only when its config names the project"
+                         " (AGENTX_PROJECT_DIR)" % obj)
+            return here
+        clause = ("%s; a gateway that reads this file enforces %s %s" % (here, obj, _RULE_WHEN))
     else:
         clause = "a gateway that reads this file enforces %s %s" % (obj, _RULE_WHEN)
     # 🔴 THE MCP DOOR NEEDS THE HALF THIS SENTENCE LEAVES OUT. Through `uvx agentx-mcp --review`
@@ -14126,6 +14203,249 @@ def execute_demo(closing=True):
     print("=" * 75)
 
 
+def _print_unfamiliar(result):
+    """The "UNFAMILIAR IN THE LAST 7 DAYS" section of `agentx audit`, from `baseline.find_unfamiliar` (or the
+    demo's rows). Prints nothing and returns False when there is nothing to compare: no calls
+    since the date, or none before it on a record never trimmed (a new install has no normal yet,
+    and a section of "not enough history" lines would only be noise on its first week). On a
+    trimmed record it prints even with none before it, so silence never stands for a history the
+    record's limit took.
+
+    🔴 "NOT ENOUGH HISTORY" STAYS ITS OWN LINE. It is never folded into "nothing new": one means
+    we compared and found nothing, the other that we could not compare."""
+    from .baseline import MIN_CALLS_FOR_BASELINE, DEFAULT_RECENT_DAYS
+    if not result.get("readable", True) or not result.get("agents"):
+        return False
+    # Retention can take every earlier call on a busy ledger (10,000 rows, the calls that ran
+    # first), and silence would read as "nothing changed". So a trimmed ledger prints the section
+    # even with no earlier calls: each agent's own line ("0 earlier calls, too few ... not checked
+    # yet"), true per agent, under the screen's "This ledger has been trimmed" note above the
+    # table, which prints whenever the counter says so (the section has no note of its own). A ledger never
+    # trimmed and too young for history stays silent, as before. (Round 2 and 3 of the review: a
+    # dedicated "nothing to compare" line overclaimed twice, about removals and then about what
+    # is on record; the per-agent count claims only what was counted.)
+    trimmed = result.get("covers_all", True) is False
+    # Gated on the agents it lists, not the record-wide count: earlier calls of an agent with none
+    # this week made a section of nothing but "0 earlier calls" lines (review, round 4).
+    if not any(agent["history_calls"] for agent in result["agents"]) and not trimmed:
+        return False
+    # The date is said once, in the heading; each agent's line says only how many earlier calls
+    # it is compared with ("earlier" = before that date).
+    since_day = _local_day_and_clock(result["since"])[0]
+    print("  UNFAMILIAR IN THE LAST %d DAYS, since %s, against earlier calls"
+          % (DEFAULT_RECENT_DAYS, since_day))
+    for agent in result["agents"]:
+        name = agent["agent"] or "no agent name"
+        earlier = _plural(agent["history_calls"], "earlier call")
+        if not agent["enough_history"]:
+            print(_wrap("%s: %s, too few to know what is normal, so not checked yet (it takes %d)."
+                        % (name, earlier, MIN_CALLS_FOR_BASELINE), "    ", hang="  "))
+            continue
+        if not agent["findings"]:
+            # Exactly what was compared, no more: smaller amounts or new argument names are not
+            # checked, so "the same amounts" would claim more than the comparison measured.
+            print(_wrap("%s: nothing new. No new tool, no new host and no larger amounts than in "
+                        "its %s." % (name, earlier), "    ", hang="  "))
+            continue
+        print("    %s (%s):" % (name, earlier))
+        for f in agent["findings"]:
+            if f["kind"] == "new_tool":
+                what = "never called before"
+            elif f["kind"] == "new_host":
+                what = "sent to a new host, %s" % f["detail"]
+            else:
+                # `before` is None when every earlier amount was under 1 (recorded as 0) or the
+                # tool carried none: say that, never "at most no amount" (code review).
+                what = ("amounts in %s; before, at most %s" % (f["detail"], f["before"]) if f["before"]
+                        else "amounts in %s; before, every amount was under 1, or none was recorded"
+                        % f["detail"])
+            day, clock = _local_day_and_clock(f["first"])
+            when = ("1 call, on %s at %s" % (day, clock[:5]) if f["calls"] == 1
+                    else "%s, the first on %s at %s" % (_plural(f["calls"], "call"), day, clock[:5]))
+            print(_wrap("%s: %s" % (f["tool"], what), "      ", hang="  "))
+            print("        %s" % when)
+    if any(agent["findings"] for agent in result["agents"]):
+        # The screen ends with "To block calls, not just record them: AGENTX_POSTURE=enforce",
+        # and a reader could expect that to stop an unfamiliar call.
+        print(_wrap("These calls ran: unfamiliar is not blocked, even with AGENTX_POSTURE=enforce.",
+                    "    ", hang="  "))
+    # No trimmed-record note of its own: the audit screen already says it once, above the table
+    # ("This ledger has been trimmed ... It keeps the last 30 days or 10,000 records"), from the same
+    # counter, and a second note in other words (calls, not records) said one fact twice (the
+    # review's Preferences, round 4). The JSON keeps `covers_all`.
+    print("")
+    return True
+
+
+def execute_drift_demo():
+    """`agentx demo --drift`: what the UNFAMILIAR section of `agentx audit` shows, on two
+    weeks of a demo agent's calls. Runs the same comparison `agentx audit` runs on a real ledger;
+    the rows are made here and written nowhere."""
+    import time as _time
+    from .baseline import (demo_weeks, unfamiliar_from_rows, since_for, DEFAULT_RECENT_DAYS,
+                           MIN_CALLS_FOR_BASELINE)
+    now = _time.time()
+    rows = demo_weeks(now)
+    result = unfamiliar_from_rows(rows, since_for(now))
+    print("\n\U0001f50e WHAT CHANGED IN AN AGENT                (demo data, nothing recorded)")
+    print("=" * 75)
+    print(_wrap("Two weeks of a demo billing agent's calls. The first week is its normal. In "
+                "the second, as if after a model upgrade, it calls a tool it never used, posts "
+                "to a new host and charges amounts in the thousands.", "  "))
+    print("")
+    _print_unfamiliar(result)
+    print(_wrap("For your own agents (each needs %d calls from before the last %d days):"
+                % (MIN_CALLS_FOR_BASELINE, DEFAULT_RECENT_DAYS), "  "))
+    print("      agentx audit")
+    print("=" * 75)
+
+
+def _iso_day(text):
+    """The local day of an ISO time, as the screens print days; "" when it cannot be read."""
+    try:
+        return _local_day_and_clock(datetime.fromisoformat(str(text)).timestamp())[0]
+    except Exception:
+        return ""
+
+
+def execute_evidence_demo():
+    """`agentx demo --evidence`: a sample evidence report. A made-up clinic booking agent's last
+    four weeks are run through the real decorator in a folder of their own (`evidence_demo.run`),
+    and the record is read back by the code `agentx evidence`, `agentx audit` and `agentx match`
+    run. Every number printed comes from those readers; the screen only arranges them, in the
+    order of the sample report: coverage, calls, rules, what changed, bookings, the record."""
+    from .decorators import set_atexit_summary_quiet, set_audit_banner_quiet
+    from . import evidence_demo
+    from .evidence import coverage_line
+    from .matcher import core as match_core
+    set_atexit_summary_quiet(True)
+    set_audit_banner_quiet(True)
+    _mark_demo_session()
+    out = evidence_demo.run()
+    doc = out["evidence"]
+    print("\n\U0001f4c4 A SAMPLE EVIDENCE REPORT          (demo data, your own record untouched)")
+    print("=" * 75)
+    print(_wrap("A made-up clinic's booking agent: its last %d days of calls, run through AgentX "
+                "just now in a folder of their own. Every number below is AgentX's own output on "
+                "that record. Dates in sections 3 and 4 are your local time; section 5 and the "
+                "files use UTC."
+                % evidence_demo.DAYS, "  "))
+
+    print("\n  1. COVERAGE")
+    rows = doc.get("coverage")
+    if isinstance(rows, list) and rows:
+        # In plain words, not the file's field name: the reader has not met the file yet.
+        print(_wrap("%s and %s: every call made through the AgentX decorator on them. A call the "
+                    "agent made any other way would not be counted."
+                    % (_plural(len({r["agent"] for r in rows}), "agent"),
+                       _plural(len({r["tool"] for r in rows}), "tool")), "     "))
+    else:
+        print(_wrap(coverage_line(doc) or "", "     "))
+
+    print("\n  2. CALLS")
+    total = sum(r["calls"] for r in (doc.get("coverage") or []))
+    counts = out["counts"]
+    line = "%s recorded" % _plural(total, "call")
+    if counts:
+        stopped, held, refused, halted, _watched = counts
+        line += ", %d stopped" % stopped
+        if held:
+            line += ", %d held for a person and not approved" % held
+        if refused:
+            line += ", %d not run (no verdict)" % refused
+        if halted:
+            line += ", %d halted (a runaway loop)" % halted
+    print(_wrap(line + ".", "     "))
+
+    print("\n  3. RULES AND WHAT HAPPENED")
+    # How many rules were checking, before the ones that acted: a rule that held with nothing to
+    # stop is part of the answer a reviewer asks for, and the file lists every one.
+    in_force = len(doc.get("rules_in_force") or [])
+    print(_wrap("%s in force, each listed in the evidence file." % _plural(in_force, "rule"),
+                "     "))
+    by_rule = {}
+    for row in doc.get("stopped_or_held_calls") or []:
+        by_rule.setdefault(row.get("rule") or "no rule named", []).append(row)
+    for rule in sorted(by_rule):
+        rows = by_rule[rule]
+        tools = ", ".join(sorted({str(r.get("tool")) for r in rows}))
+        days = ", ".join(sorted({_iso_day(r.get("time")) for r in rows} - {""}))
+        print(_wrap("%s: %s stopped (%s), on %s." % (rule, _plural(len(rows), "call"), tools, days),
+                    "     ", hang="  "))
+    hosts = (doc.get("outbound_allowlist") or {}).get(evidence_demo.AGENT) or []
+    if "Outbound Allowlist" not in by_rule:
+        print(_wrap("Outbound Allowlist: no call stopped; %s on the agent's list."
+                    % _plural(len(hosts), "site"), "     ", hang="  "))
+    keys = out.get("held_keys") or {}
+    for agent in keys.get("agents") or []:
+        for k in agent.get("keys") or []:
+            print(_wrap("Keys the agent holds: %s %s ending %s, in a run named %s, used by %s."
+                        % (k.get("provider"), k.get("label"), k.get("last4"),
+                           k.get("environment") or "(no name)",
+                           ", ".join(k.get("tools") or []) or "no tool seen"),
+                        "     ", hang="  "))
+    print(_wrap("Live keys in a run named dev or test: %d flagged." % len(keys.get("flags") or []),
+                "     ", hang="  "))
+
+    change = out["story"].get("change_day")
+    print("\n  4. WHAT THE AGENT STARTED DOING THIS WEEK")
+    if change is not None:
+        print(_wrap("In this demo its model was changed on %s. The check is not told that: it "
+                    "compares the last 7 days with the calls before them."
+                    % _local_day_and_clock(change.timestamp())[0], "     "))
+    # The audit's section ends with its own blank line; one blank between sections, not two.
+    listed = _print_unfamiliar(out["unfamiliar"])
+    if not listed:
+        print("     Nothing to compare yet.")
+
+    result, findings = out["match"]
+    c = result.counts
+    print(("" if listed else "\n") + "  5. BOOKINGS CHECKED AGAINST THE CLINIC'S CALENDAR")
+    # The calls made beside the bookings checked: a retry is a second call for one booking, and
+    # the file's coverage counts it, so both numbers are said.
+    booking_calls = sum(r["calls"] for r in (doc.get("coverage") or [])
+                        if r.get("tool") == "create_booking")
+    print(_wrap("%s checked, from %s; %d on the calendar as the call asked."
+                % (_plural(c.get("bookings_checked", 0), "booking"),
+                   _plural(booking_calls, "booking call"), c.get("bookings_as_asked", 0)),
+                "     "))
+    for key, title in match_core.LISTS:
+        for item in result.on(key):
+            start = str(((getattr(item.call, "args", None) or {}).get("start")) or "")
+            # The matcher's report prints the call above its reason; here the reason stands alone,
+            # so a reason that does not name the time asked gets it.
+            asked = (" (the call asked for %s UTC)" % start[:16].replace("T", " ")
+                     if start and start not in item.reason else "")
+            print(_wrap("%s%s: %s" % (title, asked, item.reason), "     ", hang="  "))
+    for item in result.unsure():
+        print(_wrap("Unsure: %s" % item.reason, "     ", hang="  "))
+    for name, title in result.checks_ran:
+        for f in findings:
+            if f.list_key == name:
+                print(_wrap("%s: %s" % (title, f.reason), "     ", hang="  "))
+
+    print("\n  6. THE RECORD")
+    if doc.get("record_intact"):
+        # What the check found, never more: it cannot see a rewrite of the whole journal (the
+        # wording `agentx audit` uses for the same check).
+        # No record head: it is a handle for checking this record later, and the demo's record
+        # is not one the reader will check.
+        print(_wrap("Tamper check passed: no edit made outside AgentX was found (checked just "
+                    "now).", "     ", hang="  "))
+    else:
+        print(_wrap("The tamper check did not pass, or could not run.", "     ", hang="  "))
+
+    print("")
+    print(_wrap("The files, to open: %s (the evidence file), %s (the calendar check) and %s, in:"
+                % (evidence_demo.EVIDENCE_FILE, evidence_demo.MATCH_FILE,
+                   evidence_demo.CALENDAR_FILE), "  "))
+    print("  %s" % out["folder"])
+    # The step before the command: on a machine with no record, agentx evidence lists nothing.
+    print("  For your own agents: put @agentx_protect on their tools, run them, then:")
+    print("      agentx evidence")
+    print("=" * 75)
+
+
 def execute_audit_demo(closing=True):
     """The WATCH half of the demo, and now the half that matches a plain install.
 
@@ -14412,6 +14732,11 @@ def _print_cli_usage(advanced=False):
     # in the other posture. It earns a line in the DEFAULT view for the same reason `audit`
     # does: it is the rung between them, and a rung nobody can find is not a rung.
     print("                ('demo --audit' runs the same agent in watch-only mode and fills the audit screen)")
+    # The drift demo: what `agentx audit` lists once an agent starts doing something new. Same
+    # words as the /docs CLI row's second half.
+    print("                ('demo --drift' shows how audit lists an agent doing something new)")
+    # The sample evidence report: same words as the /docs CLI row's last part.
+    print("                ('demo --evidence' prints a sample evidence report from a made-up agent's record)")
     # In the DEFAULT view: for a Claude Code user it is the whole of wiring us in, one command.
     print("  hook        Check Claude Code's shell commands and MCP calls ('hook install' adds it to")
     print("                this project's .claude/settings.local.json; '--enforce' blocks)")
@@ -14719,7 +15044,40 @@ def main():
         # than being renamed: it is in shell histories, in our own printed copy and in the
         # docs, and a flag that starts erroring teaches people we break things.
         _demo_args = [a.lower() for a in args[1:]]
-        if any(a in ("--audit", "audit") for a in _demo_args):
+        # A flag `demo` does not know used to run the default demo in silence, so a typo
+        # (`--drfit`) or a flag from a newer SDK looked like a demo that ignored it (code review).
+        # Refused instead. The reader's own text is not echoed (no quoting is safe in both shells,
+        # the `rules` note below); a close match is offered from our own list.
+        # Exactly the spellings the dispatch below acts on (the bare words are older usage).
+        _demo_known = ("--audit", "--enforce", "--drift", "--evidence")
+        _takes = "agentx demo takes --audit, --enforce, --drift or --evidence, or nothing."
+        if any(a in ("--help", "-h", "help") for a in _demo_args):
+            # Asked for, so it is help (exit 0), not a refusal (round 2 of the review); the bare
+            # word too, as `demo` takes bare words and `agentx help` exists (round 4). One line per
+            # choice, so a reader can pick one without the docs (round 4); the --drift words are the
+            # `agentx help` and /docs row's.
+            print("agentx demo            watching, then blocking (offline, no key)")
+            print("agentx demo --audit    watching: the DROP TABLE is recorded and still runs")
+            print("agentx demo --enforce  blocking: the DROP TABLE is stopped")
+            print("agentx demo --drift    how agentx audit lists an agent doing something new")
+            print("agentx demo --evidence a sample evidence report, from a made-up agent")
+            sys.exit(0)
+        _unknown = [a for a in _demo_args
+                    if a not in _demo_known + ("audit", "enforce", "drift", "evidence")]
+        if _unknown:
+            import difflib
+            print("Nothing ran: %s" % _takes)
+            _near = difflib.get_close_matches(_unknown[0], _demo_known, n=1, cutoff=0.6)
+            if _near:
+                print("Did you mean: agentx demo %s" % _near[0])
+            # The one-line-per-choice help is otherwise found only by guessing it (round 5).
+            print("What each one shows: agentx demo --help")
+            sys.exit(2)
+        if any(a in ("--evidence", "evidence") for a in _demo_args):
+            execute_evidence_demo()
+        elif any(a in ("--drift", "drift") for a in _demo_args):
+            execute_drift_demo()
+        elif any(a in ("--audit", "audit") for a in _demo_args):
             execute_audit_demo()
         elif any(a in ("--enforce", "enforce") for a in _demo_args):
             execute_demo()

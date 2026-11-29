@@ -22,6 +22,11 @@ def produced_by():
     return {"tool": "agentx match", "package": PACKAGE, "version": _version(), "url": SITE}
 
 
+# What a report can speak for: the files it was given, nothing else. The screen prints it under
+# the files; the JSON carries it as "reach".
+REACH = "Only what these files hold was checked: a call, booking or message not in them was not."
+
+
 def to_json(result, inputs, findings=(), plugin_problems=()):
     lists = {}
     for key, _title in core.LISTS:
@@ -29,6 +34,7 @@ def to_json(result, inputs, findings=(), plugin_problems=()):
     return {
         "produced_by": produced_by(),
         "inputs": inputs,
+        "reach": REACH.replace("these files", "the files in inputs"),
         # what the matching assumed, only when matching ran: the screen leaves it out on the same rule,
         # and a calendar-only run assumes nothing about records' time zones or the agent's account
         "inferred": {} if all(k in result.not_checked for k, _t in core.LISTS) else result.inferred,
@@ -186,6 +192,8 @@ def to_markdown(result, inputs, findings=(), plugin_problems=(), plain=False, de
         for k, v in inputs.items():
             if v:
                 lines.append("  %-8s %s" % (k, v))
+        # Its reach, said once: "nothing to look at" below means nothing among these files.
+        lines.append(REACH)
     lines.append("")
     seen = []
     if inputs.get("tasks") or inputs.get("sdk log") or demo:

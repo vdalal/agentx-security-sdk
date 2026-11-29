@@ -1,14 +1,16 @@
-__version__ = "0.5.13"
+__version__ = "0.5.14"
 # 🔴 0.5.0, NOT 0.4.32, BECAUSE THE DEFAULT POSTURE FLIPPED. A keyless install that upgrades
 # across this line goes from blocking every catch to recording it and letting the call run.
 # No API changed, so a patch number would have been "honest" and would have told an
 # upgrading operator nothing; the minor bump is the one signal read without a changelog.
 # (0.4.32 was cut in the tree and never published, so the number was free.)
-# ISO date this version was cut. Drives the OFFLINE staleness notice
-# (pulse.staleness_notice): an old install nags ITSELF to upgrade with no network
-# call, because pip cannot declare a minimum version of the leaf package and so
-# nothing else can reach a pinned install. MUST move with __version__.
-__released__ = "2026-11-26"
+# ISO date that drives the OFFLINE staleness notice (pulse.staleness_notice): an old
+# install nags ITSELF to upgrade with no network call, because pip cannot declare a
+# minimum version of the leaf package and so nothing else can reach a pinned install.
+# The BUILD stamps the upload day into the package (build_stamp.py), so this in-tree
+# value is never hand-edited and does not move with __version__; it is only the
+# default a source checkout reads, and what the staleness tests read.
+__released__ = "2026-11-29"
 
 # The rule "never ship SDK source under a version that is ALREADY published" still
 # stands; what is gone is the hand-maintained `__published__` constant that used to

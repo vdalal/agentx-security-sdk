@@ -910,7 +910,7 @@ def gateway_list_known(doc):
 
 
 def _sendable(s):
-    """None, or text UTF-8 can carry. A lone surrogate (`"\ud800"` in the file, plain ASCII on
+    """None, or text UTF-8 can carry. A lone surrogate (`"\\ud800"` in the file, plain ASCII on
     disk) passes every `isinstance(str)` and fails the gateway's store; sent, it would be refused
     with its whole batch every time (review)."""
     if s is None:

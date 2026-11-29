@@ -3,7 +3,8 @@
 The same schema as the hosted gateway's file (`agentx.evidence/2`), marked `door: "local"`, with
 each field's local meaning: the rules this machine checks calls against (each with a reviewer's
 description), the rules switched off and what still runs, the calls the local record shows
-stopped or held (a call stopped while watching is listed as having run), a fingerprint over the
+stopped or held (a call it would have stopped while watching is listed as having run), a
+fingerprint over the
 local rules and the SDK version, and the record's latest chain link, which
 `agentx audit --record --head` checks later. A field with no local source is named in
 `not_on_this_door`, never filled in.
@@ -614,6 +615,66 @@ def _record_head(db_path):
     return "ledger:%s:%s" % (v["head_seq"], v.get("head_link") or ""), v.get("intact")
 
 
+def _coverage(db_path):
+    """(rows, since, undated) for the coverage statement, or (None, None, False) when the record
+    cannot be read: every agent and tool this record holds calls from, with how many, over the
+    whole record (allowed, stopped, held and the rest), so a reviewer can see what AgentX saw and,
+    by what is missing, what it did not. A row with no tool name is not a tool call (a prompt
+    check) and is left out. `since` is the oldest call counted; `undated` says a counted call has
+    no date, so the period cannot be stated (the rule `records_kept` follows for its lists)."""
+    from . import db
+    if not os.path.exists(db_path):
+        return [], None, False
+    try:
+        conn = db.calls_view(sqlite3.connect(db.read_only_uri(db_path), uri=True))
+        try:
+            rows = conn.execute(
+                "SELECT agent_id, tool_name, COUNT(*) FROM event_log "
+                "WHERE tool_name IS NOT NULL AND tool_name != '' "
+                "GROUP BY agent_id, tool_name").fetchall()
+            oldest, undated = conn.execute(
+                "SELECT MIN(timestamp), COALESCE(SUM(timestamp IS NULL), 0) FROM event_log "
+                "WHERE tool_name IS NOT NULL AND tool_name != ''").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None, None, False
+    from .hook import HOOK_AGENT_LABELS as _HOOK_LABELS
+    # Two agent ids can carry one label only if a label is reused; summed, so no row repeats.
+    merged = {}
+    for agent, tool, calls in rows:
+        key = (_HOOK_LABELS.get(agent, agent), tool)
+        merged[key] = merged.get(key, 0) + int(calls or 0)
+    out = [{"agent": a, "tool": t, "calls": n}
+           for (a, t), n in sorted(merged.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1])))]
+    return out, (_iso(oldest) if oldest is not None else None), bool(undated)
+
+
+def coverage_line(doc):
+    """The line printed beside a written file: how many agents and tools it covers, and that it
+    covers only what AgentX recorded. None for a file with no coverage field (a gateway older
+    than it), so nothing is said about what the file never stated. The TypeScript command prints
+    the same words (ts-sdk/src/evidence.ts coverageLine)."""
+    if "coverage" not in doc:
+        return None
+    rows = doc["coverage"]
+    if not isinstance(rows, list):
+        return "Which agents and tools this file covers could not be read."
+    if not rows:
+        return "It covers no agent yet: the record holds no tool call."
+    # A row that is not an object (a gateway, or something in front of it, sent one) is counted
+    # by nothing, never a crash after the file is written; with no object left, the coverage was
+    # not read. TypeScript's coverageLine filters the same way.
+    rows = [r for r in rows if isinstance(r, dict)]
+    if not rows:
+        return "Which agents and tools this file covers could not be read."
+    agents = len({str(r.get("agent")) for r in rows})
+    tools = len({str(r.get("tool")) for r in rows})
+    return ("It covers %d agent%s and %d tool%s, counting only calls AgentX recorded; the "
+            "file's coverage_note says which calls those are."
+            % (agents, "" if agents == 1 else "s", tools, "" if tools == 1 else "s"))
+
+
 def build(db_path=None):
     from . import db
     from . import rules as rules_mod
@@ -635,7 +696,9 @@ def build(db_path=None):
         if readable else None
     head, intact = _record_head(db_path)
     read_backs = db.get_read_backs(db_path) if readable else None
-    could_not_read = [name for name, value in (("stopped_or_held_calls", stopped),
+    coverage, coverage_since, coverage_undated = _coverage(db_path)
+    could_not_read = [name for name, value in (("coverage", coverage),
+                                               ("stopped_or_held_calls", stopped),
                                                ("sites_recorded", sites),
                                                ("read_backs", read_backs),
                                                ("outbound_allowlist", allowlist))
@@ -652,7 +715,9 @@ def build(db_path=None):
         "max_rows_shared": True,
         "stopped_or_held_since": stopped[-1]["time"] if stopped and not stopped_undated else None,
         "sites_since": None if sites_undated else sites_since,
-        "period_unknown": ((["stopped_or_held_calls"] if stopped_undated else [])
+        "coverage_since": None if coverage_undated else coverage_since,
+        "period_unknown": ((["coverage"] if coverage_undated else [])
+                           + (["stopped_or_held_calls"] if stopped_undated else [])
                            + (["sites_recorded"] if sites_undated else [])),
     }
     # schema, produced_by and about first, in the hosted file's order: what a reader opening the
@@ -666,6 +731,10 @@ def build(db_path=None):
         "before_you_share": w["notes"]["before_you_share"],
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "sdk_version": version,
+        # What this record can speak for, before anything it says: a "nothing stopped" below
+        # means nothing stopped among these.
+        "coverage": coverage,
+        "coverage_note": notes["coverage"],
         "rules_readable": load_error is None,
         "rules_load_error": load_error,
         "rules_in_force": in_force,
@@ -831,6 +900,9 @@ def _from_gateway(args, gateway_url, api_key, admin_key=None, admin_refusal=None
     # nobody switched (its `why` in the file says which). The TypeScript command prints the same.
     print("Wrote %s: %d rule%s in force, %d off, %s."
           % (out_path, rules, "" if rules == 1 else "s", _count("rules_off") or 0, calls))
+    covered = coverage_line(doc)
+    if covered:
+        print(covered)
     if doc.get("record_head"):
         print("Record's latest entry: %s" % _sanitize_detail(str(doc["record_head"]), limit=200))
         print("To check later that the record was not rewritten: agentx evidence --gateway "
@@ -910,6 +982,7 @@ def main(args=None, gateway_url=None, api_key="", admin_key=None, admin_refusal=
         calls += ", %d flagged while watching (%s)" % (watched, "it ran" if watched == 1 else "they ran")
     print("Wrote %s: %d rules in force, %d switched off, %s."
           % (out_path, len(doc["rules_in_force"]), len(doc["rules_off"]), calls))
+    print(coverage_line(doc))
     # The one value the reader is told to keep and check later, so it is printed, not left at
     # the bottom of the file (walk: "Where is record_head?").
     if doc.get("record_head"):
