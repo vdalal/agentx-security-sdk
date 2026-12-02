@@ -46,8 +46,11 @@ class MatchStop(Exception):
 
 
 class Task(object):
-    def __init__(self, id, time=None, text="", raw=None):
+    def __init__(self, id, time=None, text="", raw=None, by=None):
         self.id, self.time, self.text, self.raw = id, time, text or "", raw or {}
+        # Who asked: the person or system that gave the agent the task. Context only: it never sets
+        # an item's cause, which comes from the records (cause.py).
+        self.by = by or None
 
 
 class Call(object):
@@ -57,6 +60,7 @@ class Call(object):
         self.entity_by = None       # "id" or "name": how it was found
         self.entity_arg = None      # which argument named it
         self.time_from_run = False  # True when `time` is its run's start, the call having none
+        self.agent = None           # the agent's name (its agent_id) when the log gives it
         # Argument names whose value the log did not keep whole ("[withheld]", cut short): left out
         # of `args`, so never compared, and shown to the reader as they were written.
         self.unknown_args = {}
@@ -68,6 +72,9 @@ class Run(object):
         # True when the reader knows the run belongs to no task (the SDK's own calls made between
         # tasks): never linked to a task by time, and never one task's missing run.
         self.untasked = untasked
+        # What the model said its reasoning was, when the developer passed it to reply(). Shown as
+        # that, never as why the agent acted, and it never sets a cause or a count.
+        self.reasoning = ""
         self.calls = []
         for i, c in enumerate(calls or []):
             c.run, c.index = self, i
@@ -96,16 +103,25 @@ class Item(object):
     def __init__(self, list_key, reason, task=None, run=None, call=None, records=(), unsure=False):
         self.list_key, self.reason, self.task, self.run, self.call = list_key, reason, task, run, call
         self.records, self.unsure = list(records), unsure
+        # Who most likely caused it and a short code for why (matcher/cause.py sets both once every
+        # list and check has run; a plug-in check may set its own).
+        self.cause, self.why = None, None
 
     def to_dict(self):
-        out = {"list": self.list_key, "reason": self.reason}
+        out = {"list": self.list_key, "reason": self.reason, "cause": self.cause, "why": self.why}
         if self.task is not None:
             out["task"] = {"id": self.task.id, "text": self.task.text}
+            if getattr(self.task, "by", None):
+                out["task"]["by"] = self.task.by
         if self.run is not None:
             out["run"] = {"id": self.run.id, "reply": self.run.reply}
+            if getattr(self.run, "reasoning", ""):
+                out["run"]["reasoning"] = self.run.reasoning
         if self.call is not None:
             out["call"] = {"tool": self.call.tool,
                            "args": _jsonable(dict(self.call.args, **self.call.unknown_args))}
+            if getattr(self.call, "agent", None):
+                out["call"]["agent"] = self.call.agent
             if getattr(self.call, "raised", None):
                 out["call"]["raised"] = self.call.raised
         if self.records:
@@ -840,9 +856,13 @@ def match(tasks, runs, records, settings=None):
             for r in extra:
                 by_field.setdefault(r.field, [hits[id(c)][r.field]]).append(r)
             told = ", ".join("%s %d times" % (f, len(rs)) for f, rs in sorted(by_field.items(), key=lambda kv: str(kv[0])))
-            res.items.append(Item(LIST_DUPLICATE, outside + "One call, and the records show its change more "
-                                  "than once (%s)." % told, task, run, c,
-                                  [r for rs in by_field.values() for r in rs], unsure=run.untasked))
+            twice = Item(LIST_DUPLICATE, outside + "One call, and the records show its change more "
+                         "than once (%s)." % told, task, run, c,
+                         [r for rs in by_field.values() for r in rs], unsure=run.untasked)
+            # One call: the agent asked once, so the second record may be the system's (a retry, a
+            # webhook sent twice). Not known, so still counted as may be the agent's (cause.py).
+            twice.cause, twice.why = "unknown", "recorded_twice"
+            res.items.append(twice)
         raised = getattr(c, "raised", None)
         others = getattr(c, "others_raised", None)
         if raised or others:

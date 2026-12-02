@@ -201,8 +201,10 @@ _QUERY = """
 """
 
 
-def find_unfamiliar(path, now=None, days=DEFAULT_RECENT_DAYS, include_ours=False):
-    """`unfamiliar_from_rows` over the ledger at `path`, split `days` before `now`.
+def find_unfamiliar(path, now=None, days=DEFAULT_RECENT_DAYS, include_ours=False, since=None):
+    """`unfamiliar_from_rows` over the ledger at `path`, split `days` before `now`, or at `since`
+    (epoch seconds) when given: `agentx digest` splits at the last digest, so the normal is every
+    call before it and nothing told then is told again.
 
     Adds `readable` (False when the ledger could not be read: never reported as an empty one) and
     `covers_all` (False when retention has ever dropped rows, the inventory's own rule, so the normal
@@ -211,7 +213,7 @@ def find_unfamiliar(path, now=None, days=DEFAULT_RECENT_DAYS, include_ours=False
     """
     import os
     from .db import DESTINATION_RAN_STATUSES, _connection, _our_agents_clause
-    since = since_for(now, days)
+    since = since_for(now, days) if since is None else since
     empty = {"since": since, "history_calls": 0, "history_from": None, "agents": [],
              "readable": True, "covers_all": True}
     if not path or not os.path.exists(path):

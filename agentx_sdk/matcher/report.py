@@ -3,9 +3,13 @@ assumed about the files, so a reader can tell a finding from a guess about their
 import json
 import textwrap
 
+from . import cause as _cause
 from . import core
 
 PACKAGE = "agentx-security-sdk"
+# 2: every item carries `cause` and `why`, and `counts.by_cause` totals them. A report with no
+# "report_format" key is format 1 (SDK 0.5.14 and earlier). The other keys mean what they meant.
+REPORT_FORMAT = 2
 SITE = "https://agentx-core.com"
 
 
@@ -32,6 +36,7 @@ def to_json(result, inputs, findings=(), plugin_problems=()):
     for key, _title in core.LISTS:
         lists[key] = [i.to_dict() for i in result.on(key)]
     return {
+        "report_format": REPORT_FORMAT,
         "produced_by": produced_by(),
         "inputs": inputs,
         "reach": REACH.replace("these files", "the files in inputs"),
@@ -69,15 +74,21 @@ def _item_lines(item, bold):
         shown = dict(item.call.args, **getattr(item.call, "unknown_args", {}))
         args = ", ".join("%s=%s" % (k, _cell(v, 30)) for k, v in shown.items())
         head.append("%s(%s)" % (item.call.tool, args))
+        if getattr(item.call, "agent", None):
+            head.append("by agent %s" % _cell(item.call.agent, 40))
     events = bool(item.records) and all(r.kind in ("event", "message") for r in item.records)
     if not head and item.records and not events:
         r = item.records[0]
         head.append("%s, %s" % (r.entity_name or r.entity_id or "", r.field or ""))
     out = ["- %s: %s" % (bold(", ".join(head)), item.reason) if head else "- %s" % item.reason]
     if item.task is not None and item.task.text:
-        out.append("  - Asked: \"%s\"" % _cell(item.task.text, 120))
+        by = getattr(item.task, "by", None)
+        out.append("  - Asked%s: \"%s\"" % (" by %s" % _cell(by, 40) if by else "", _cell(item.task.text, 120)))
     if item.run is not None and item.run.reply:
         out.append("  - The agent said: \"%s\"" % _cell(item.run.reply, 120))
+    if item.run is not None and getattr(item.run, "reasoning", ""):
+        # The model's own account, passed to reply(): what it said its reasoning was, not why it acted.
+        out.append("  - The model said its reasoning was: \"%s\"" % _cell(item.run.reasoning, 160))
     # An event in a calendar that names no zone is shown in the offset the call wrote its time in, so
     # the booking reads beside the call ("12:00 to 12:45 -05:00" under "12:00:00-05:00", not in UTC).
     offsets = {core.offset_of(v) for v in (item.call.args.values() if item.call is not None else ())} - {None}
@@ -104,6 +115,8 @@ def _item_lines(item, bold):
         out.append("  - Record %s, %s: %s %s, %s -> %s, by %s" % (
             r.id, when, _cell(r.entity_name or r.entity_id), _cell(r.field), _cell(r.old, 30) or "(empty)",
             _cell(r.new, 30), r.actor or "unknown"))
+    if getattr(item, "cause", None):
+        out.append("  - Cause: %s" % _cause.WORDS.get(item.cause, _cause.WORDS[_cause.UNKNOWN]))
     return out
 
 
@@ -225,8 +238,14 @@ def to_markdown(result, inputs, findings=(), plugin_problems=(), plain=False, de
         lines.append("%s checked against the calendar; %d %s on it as the call asked." % (
             _n(n, "booking call"), c.get("bookings_as_asked", 0), "is" if c.get("bookings_as_asked", 0) == 1 else "are"))
     lines.append("")
-    total = sum(c.get(k, 0) for k, _t in core.LISTS) + len(findings)
+    # The headline counts what may be the agent's (cause agent or unknown). What the carrier, the
+    # platform or a person caused is listed at the end and said here as not counted.
+    everything = list(result.items) + list(findings)
+    total = len(_cause.counted(everything))
+    not_counted = len(_cause.apart(everything))
     unsure_n = c.get("unsure", 0)
+    apart_said = (" Not counted: %d caused by the carrier, the platform or a person (listed at the end)."
+                  % not_counted) if not_counted else ""
     if nothing_checked(result, findings) and _on_its_own(result) == "calendar":
         lines.append(bold("Nothing was checked: no event in the calendar file could be read (see the note below)."))
     elif nothing_checked(result, findings):
@@ -244,7 +263,9 @@ def to_markdown(result, inputs, findings=(), plugin_problems=(), plain=False, de
             # nor is a run where some events were checked only among themselves (the note says why)
             n = c["events_apart"]
             summary += ", %s could not be compared with the rest (see the note)" % _n(n, "event")
-        lines.append(bold(summary + "."))
+        lines.append(bold(summary + "." + apart_said))
+    elif not_counted:
+        lines.append(bold("Nothing that may be the agent's." + apart_said))
     elif result.checks_ran and all(k in result.not_checked for k, _t in core.LISTS):
         lines.append(bold("Nothing to look at: the checks that ran found nothing."))
     else:
@@ -295,20 +316,27 @@ def to_markdown(result, inputs, findings=(), plugin_problems=(), plain=False, de
         lines.append("")
 
     for n, (key, title) in enumerate(core.LISTS, 1):
-        items = result.on(key)
+        items = _cause.counted(result.on(key))      # a person's change is listed at the end
         if key in result.not_checked:
             lines.append(h(2, "%d. %s: not checked, %s" % (n, title, result.not_checked[key])))
             lines.append("")
             continue
         lines.append(h(2, "%d. %s (%d)" % (n, title, len(items))))
         lines.append("")
-        if not items:
-            lines.append("None.")
+        # As the checks below say it: "None." alone read as a clean list when its items were moved
+        # under "Not counted".
+        moved = len(_cause.apart(result.on(key)))
+        if not items and moved:
+            lines.append("None that may be the agent's.")      # "(0)" alone says an empty list
         for item in items:
             lines.extend(_item_lines(item, bold))
+        if moved:
+            lines.append("%s caused by the carrier, the platform or a person: under \"Not counted\" at the end."
+                         % ("1 more" if moved == 1 else "%d more" % moved))
         lines.append("")
 
     _checks(lines, result, findings, h, bold)
+    _not_counted(lines, list(result.items) + list(findings), h, bold)
 
     unsure = result.unsure()
     if unsure:
@@ -332,22 +360,44 @@ def _records_only(lines, result, findings, h, bold):
     if result.notes:
         lines.append("")
     _checks(lines, result, findings, h, bold)
+    _not_counted(lines, list(findings), h, bold)
+
+
+def _not_counted(lines, items, h, bold):
+    """What the carrier, the platform or a person caused: listed, never counted as the agent's."""
+    rest = _cause.apart(items)
+    if not rest:
+        return
+    lines.append(h(2, "Not counted: caused by the carrier, the platform or a person (%d)" % len(rest)))
+    lines.append("")
+    for item in rest:
+        lines.extend(_item_lines(item, bold))
+    lines.append("")
 
 
 def _checks(lines, result, findings, h, bold):
-    """Each check that ran, under its own title, with what it found or "None."."""
+    """Each check that ran, under its own title, with what it found that may be the agent's, or
+    "None."; what it found that the carrier, the platform or a person caused is listed at the end."""
     shown = set()
     for name, title in result.checks_ran:
         mine = [f for f in findings if f.list_key == name]
         shown.update(id(f) for f in mine)
+        moved = len(_cause.apart(mine))
+        mine = _cause.counted(mine) + [f for f in mine if f.unsure]
         lines.append(h(2, "%s (%d)" % (title, len(mine))))
         lines.append("")
-        if not mine:
-            lines.append("None.")
+        if not mine and moved:
+            # "None." alone would read as nothing found when the check found the carrier's failures;
+            # with nothing moved, "(0)" in the heading says it once ("... (0) None." said it twice).
+            lines.append("None that may be the agent's.")
         for f in mine:
             lines.extend(_item_lines(f, bold))
+        if moved:
+            lines.append("%s caused by the carrier, the platform or a person: under \"Not counted\" at the end."
+                         % ("1 more" if moved == 1 else "%d more" % moved))
         lines.append("")
     rest = [f for f in findings if id(f) not in shown]
+    rest = _cause.counted(rest) + [f for f in rest if f.unsure]
     if rest:
         lines.append(h(2, "Other checks (%d)" % len(rest)))
         lines.append("")

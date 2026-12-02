@@ -4577,7 +4577,10 @@ _HARM_CLASS_PHRASING = {
     "DESTRUCTIVE_ACTION": ("whole-table SQL drops and deletes, a recursive rm, rd or Remove-Item "
                            "aimed at the root, a home folder, a drive or a system folder, and dd, "
                            "cat, cp, tee, mkfs, wipefs, shred, sgdisk, blkdiscard, parted, "
-                           "Format-Volume or format aimed at a disk or drive"),
+                           "Format-Volume or format aimed at a disk or drive, as well as a fork "
+                           "bomb, a downloaded script piped into a shell (curl | sh), and a file "
+                           "path that climbs two or more folders up (../../) or reads a "
+                           "credentials file such as an SSH key, a .env file or /etc/shadow"),
     # No "(SSRF)" here: the policy NAME beside it already carries the acronym, and printing
     # it twice on one line is the tell of two strings written without reading the row.
     "NETWORK_TRAVERSAL": "reaching internal-only network addresses",
@@ -9357,6 +9360,55 @@ def _call_environment():
         return None
 
 
+_MISMATCH_SAID = set()
+
+
+def _environment_for_keys(credentials_module, refs):
+    """The environment decision (`environments.decide`) for a call whose tool uses the held keys
+    `refs` names (`credentials.keys_used`). Says a disagreement with AGENTX_ENVIRONMENT once per
+    process. Never raises: a failure reads as unknown when a map exists (as the hook's does), and
+    as the declared name without one, as before the map existed."""
+    try:
+        from . import environments
+        held = credentials_module.held() if credentials_module is not None else []
+        wanted = {r.get("ref") for r in (refs or ())}
+        sources = {d["source"] for d in held if credentials_module.ref_of(d) in wanted}
+        decision = environments.for_keys(held, sources=sources)
+        mismatch = decision.get("mismatch")
+        if mismatch and mismatch not in _MISMATCH_SAID:
+            _MISMATCH_SAID.add(mismatch)
+            print("⚠️  [AgentX] %s." % mismatch, file=sys.stderr)
+        return decision
+    except Exception:
+        # With a map, the declared name here would let a prod-only rule go quiet on a live-key
+        # tool whenever reading the keys failed. Unknown is what the hook says.
+        try:
+            from . import environments
+            if environments.map_state()[0] != "no file":
+                return {"environments": [], "source": "unknown", "mismatch": None,
+                        "why": "the environment could not be worked out, %s"
+                               % environments.EVERYWHERE}
+        except Exception:
+            pass
+        declared = _call_environment()
+        return {"environments": [declared] if declared else [], "why": None,
+                "source": "declared" if declared else "none", "mismatch": None}
+
+
+def _environment_fields(decision):
+    """What the gateway is sent about where a call lands: `environment` only when it is one name
+    (an older gateway reads that alone, and a call in two environments or none must not read as
+    either), the full list and the reason for a gateway that reads them, and the declared name
+    for the record of the keys the agent holds."""
+    envs = list(decision.get("environments") or [])
+    out = {"environment": envs[0] if len(envs) == 1 else None,
+           "environment_declared": _call_environment()}
+    if decision.get("source") in ("target", "unknown"):
+        out["environments"] = envs
+        out["environment_why"] = decision.get("why")
+    return out
+
+
 def _defaulted_names(sig, args, kwargs):
     """The parameters this call left at their default, from the signature and what was passed,
     without binding it again. Empty when the signature is unknown. Never raises."""
@@ -10023,6 +10075,13 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 return _cred_uses[0] or None
             except Exception:
                 return None
+
+        def _call_lands():
+            """Where this call lands, from whether the keys this tool's code uses are live or
+            test, through the map in .agentx/environments.json; without a map, the declared
+            AGENTX_ENVIRONMENT. A disagreement with AGENTX_ENVIRONMENT is said once. Never
+            raises."""
+            return _environment_for_keys(_credentials, _credential_refs())
 
         # The same keys on this machine's ledger (`agentx audit`), keyless included: the tool's
         # links once, the agent's held list once per process (credentials.note_held). Each write
@@ -11009,9 +11068,11 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 # rule's words, threshold and number on these, and reads the money from them.
                 rule_args=_rule_args_for_gateway(func_name, _func_sig, args, kwargs,
                                                  bound=_dest_args),
-                # Where this deployment runs (AGENTX_ENVIRONMENT), for a team rule's number per
-                # environment. From the process, never from the tool's arguments.
-                environment=_call_environment(),
+                # Where this call lands, for a team rule kept to one environment or with a
+                # number per environment: from the keys this tool's code uses, through the map
+                # in .agentx/environments.json, else AGENTX_ENVIRONMENT. From the process and
+                # the tool's code, never from the tool's arguments.
+                **_environment_fields(_call_lands()),
                 # The keys this agent holds (on its first call, then every few minutes) and the
                 # ones this tool's code links it to. Watch only; never a key's value.
                 credentials=(_credentials.held_to_send(agent_id) if _credentials else None),
@@ -12072,7 +12133,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 named = {k: v for k, v in _verify_arguments(_func_sig, args, kwargs).items()
                          if k not in ("self", "cls")}
                 return runs_module.note_call_later(_func_name, named, read_back, raised, at,
-                                                   effect=effect)
+                                                   effect=effect, agent=agent_id)
             except Exception:
                 return None
 

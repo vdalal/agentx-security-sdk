@@ -272,7 +272,8 @@ class AgentXClient:
                         enforcement=None, strike_count=None, tool=None, shield_matched=None,
                         statement_text=None, dest_hosts=None, watch_source=None,
                         rule_args=None, dest_domains=None, environment=None, obeys_posture=False,
-                        credentials=None, credential_refs=None):
+                        credentials=None, credential_refs=None, environments=None,
+                        environment_why=None, environment_declared=None):
         # `tool` is APPENDED, after the deprecated `strike_count`, not slotted in beside
         # the fields it belongs with. `strike_count` is retained precisely so existing
         # direct callers do not break, and inserting ahead of it would hand a caller
@@ -411,6 +412,16 @@ class AgentXClient:
         # number may differ per environment. Sent only when set.
         if environment:
             payload["environment"] = str(environment)
+        # Where the call lands, worked out from what it targets with the map in
+        # .agentx/environments.json (`environments.decide`): the list (empty when the target is
+        # one the map does not name) and the reason in words. Sent only when the map decided;
+        # then the declared name goes apart, for the record of the keys the agent holds.
+        if environments is not None:
+            payload["environments"] = [str(e) for e in environments]
+            if environment_why:
+                payload["environment_why"] = str(environment_why)[:300]
+            payload["environment_declared"] = (str(environment_declared)
+                                               if environment_declared else None)
         # The keys this agent holds, described without the key (agentx_sdk/credentials.py), sent
         # on an agent's first call and then at most every few minutes; and the ones this call's
         # tool is linked to by its own code. Watch only: the gateway records them, never decides

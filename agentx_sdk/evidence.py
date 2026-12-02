@@ -615,6 +615,15 @@ def _record_head(db_path):
     return "ledger:%s:%s" % (v["head_seq"], v.get("head_link") or ""), v.get("intact")
 
 
+def _record_unread(db_path):
+    """True when the ledger exists and its record could not be read: a null record_head then is not
+    "no call yet", and could_not_read names it, as the gateway's file does."""
+    from .cli import _record_status
+    from . import db
+    v = _record_status(db_path, db.CHAIN_TABLES)
+    return bool(v) and bool(v.get("journaled")) and v.get("intact") is None
+
+
 def _coverage(db_path):
     """(rows, since, undated) for the coverage statement, or (None, None, False) when the record
     cannot be read: every agent and tool this record holds calls from, with how many, over the
@@ -703,6 +712,8 @@ def build(db_path=None):
                                                ("read_backs", read_backs),
                                                ("outbound_allowlist", allowlist))
                       if value is None]
+    if head is None and _record_unread(db_path):
+        could_not_read.append("record_head")
     # The hosted file's rule, decided once: a shown row with no date makes the list's period
     # unknown, never a "since" the list does not fit.
     stopped_undated = bool(stopped) and not all(r["time"] for r in stopped)
@@ -735,6 +746,19 @@ def build(db_path=None):
         # means nothing stopped among these.
         "coverage": coverage,
         "coverage_note": notes["coverage"],
+        # The model labels each agent's calls named (the coding-agent hooks, or
+        # agentx_sdk.task(model=...)), with the first and last call: a reviewer can see which model
+        # the record covers and when it changed. [] when no call named one.
+        "models_seen": [{"agent": m["agent"], "model": m["model"],
+                         "first": datetime.fromtimestamp(m["first"], timezone.utc).isoformat(),
+                         "last": datetime.fromtimestamp(m["last"], timezone.utc).isoformat(),
+                         "calls": m["calls"]} for m in db.models_seen(db_path)],
+        # Who was told, and when: each `agentx digest` sent from this folder, newest first, with
+        # the host it went to (never the rest of the URL, which is its secret).
+        "digests_sent": [{"at": _iso(d["at"]), "record": d["record"], "to": d["to"],
+                          "items": d["items"], "since": _iso(d["since"])}
+                         for d in db.digests_sent(db_path)],
+        "digests_sent_note": notes["digests_sent"],
         "rules_readable": load_error is None,
         "rules_load_error": load_error,
         "rules_in_force": in_force,
@@ -922,6 +946,19 @@ def main(args=None, gateway_url=None, api_key="", admin_key=None, admin_refusal=
 
     `--gateway` writes the file your gateway builds instead (`_from_gateway`)."""
     args = list(args or [])
+    if "--export" in args:
+        # A dated folder with the file and the records behind it, for a monthly schedule.
+        from . import record_fingerprint
+        root = _value_after(args, "--export")
+        rest = [a for a in args if a not in ("--export", root, "--gateway")]
+        if rest or not root:
+            print("usage: agentx evidence [--gateway] --export FOLDER", file=sys.stderr)
+            return 2
+        if "--gateway" in args:
+            from .envfile import DEFAULT_GATEWAY_URL
+            return record_fingerprint.export_gateway(root, api_key or admin_key,
+                                                     gateway_url or DEFAULT_GATEWAY_URL)
+        return record_fingerprint.export_local(root)
     if "--gateway" in args:
         from .envfile import DEFAULT_GATEWAY_URL     # the one spelling of the default
         return _from_gateway(args, gateway_url or DEFAULT_GATEWAY_URL, api_key,

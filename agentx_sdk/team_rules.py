@@ -144,8 +144,39 @@ def _check_rule(r, p):
                          % (p, rid, r.get("where_ask_unsupported")))
     if not isinstance(r.get("active", True), bool):
         raise ValueError("%s: rule %s has an active value that is not true or false" % (p, rid))
+    _check_only_in(r, p, rid)
     _check_number(r, p, rid)
     return r
+
+
+def _check_only_in(r, p, rid):
+    """`only_in`: the environments a rule asks in (`--only-in prod`). 🔴 MIRROR of the gateway's
+    `_check_team_rule_only_in`."""
+    if "only_in" not in r:
+        return
+    v = r["only_in"]
+    if not isinstance(v, list) or not v or len(v) > 32 or not all(
+            isinstance(e, str) and ENV_RE.match(e) for e in v):
+        raise ValueError("%s: rule %s has an only_in that is not a list of environment names "
+                         "such as prod or dev" % (p, rid))
+
+
+def environments_of(environment):
+    """The environments a call is in, as a list: a name, a list of names (a call whose targets
+    name two), or None (unknown or unnamed: the strictest). Never raises."""
+    if isinstance(environment, str):
+        return [environment] if ENV_RE.match(environment) else []
+    if isinstance(environment, (list, tuple)):
+        return [e for e in environment if isinstance(e, str) and ENV_RE.match(e)]
+    return []
+
+
+def applies_in(rule, environment):
+    """False only when the call's environment is KNOWN and none of it is one the rule's
+    `only_in` names. Unknown or unnamed is the strictest, so the rule applies there."""
+    only = rule.get("only_in")
+    envs = environments_of(environment)
+    return not only or not envs or bool(set(envs) & set(only))
 
 
 def read_team_rules(path=None):
@@ -215,13 +246,14 @@ def _added(r):
 
 def add_team_rule(tools, match, why, *, said=None, owner=None, where_ask_unsupported="warn",
                   path=None, argument=None, hold_at=None, currency=None, currency_field=None,
-                  unit=None, recipient=None):
+                  unit=None, recipient=None, only_in=None):
     """Write one active rule and return it. Raises ValueError, with nothing written, on a rule
     that cannot be stored or a file that cannot be read. `argument` and `hold_at` make it a rule
     with a number: it holds a call whose argument is at or above the number."""
     p = team_rules_path(path)
     rules = read_team_rules(p)
-    same = existing_team_rule(tools or [SHELL], match, rules, argument=argument)
+    same = existing_team_rule(tools or [SHELL], match, rules, argument=argument,
+                              only_in=only_in)
     if same is not None:
         # A switched-off one says so: "already a team rule" alone reads as in force, and the
         # person is left wondering why the call still runs.
@@ -241,6 +273,8 @@ def add_team_rule(tools, match, why, *, said=None, owner=None, where_ask_unsuppo
             "action": "ask",
             "where_ask_unsupported": where_ask_unsupported,
             "why": why}
+    if only_in:
+        rule["only_in"] = list(dict.fromkeys(only_in))
     if argument is not None:
         rule["argument"] = argument
     if hold_at is not None:
@@ -281,19 +315,20 @@ def add_tool_rule(tool, words=None, gateway_url=None, key=None):
     return add_team_rule([tool], [tool] + ([words] if words else []), asks_before(tool, words))
 
 
-def existing_team_rule(tools, match, rules, argument=None):
+def existing_team_rule(tools, match, rules, argument=None, only_in=None):
     """The rule in `rules` that checks the same tools for the same phrases (any order, any
     case) and reads the same argument (None for a rule on phrases alone), or None. Its reason
     and its number may differ; the match is what decides what gets asked. Without the argument
     in the key, a number rule beside an every-call rule on one tool was refused as the same
     rule. Mirror of the website's `sameRule`."""
-    def key(ts, ms, arg):
+    def key(ts, ms, arg, only):
         return (frozenset(str(t).strip() for t in ts if str(t).strip()),
                 frozenset(str(m).strip().lower() for m in ms if str(m).strip()),
-                arg or None)
-    wanted = key(tools, match or [], argument)
+                arg or None, frozenset(only or ()))
+    wanted = key(tools, match or [], argument, only_in)
     return next((r for r in rules
-                 if key(r["tools"], r["match"], r.get("argument")) == wanted), None)
+                 if key(r["tools"], r["match"], r.get("argument"), r.get("only_in")) == wanted),
+                None)
 
 
 def remove_team_rule(rule_id, path=None):
@@ -357,13 +392,16 @@ def is_money(rule):
 
 
 def hold_at_for(rule, environment):
-    """(the number `rule` holds at in `environment`, the environment it is for). No environment,
-    or one the map does not name: the lowest, with None."""
+    """(the number `rule` holds at in `environment`, the environment it is for). A call in two
+    environments the map names: the lower of their numbers. No environment, or none the map
+    names: the lowest, with None."""
     hold_at = rule["hold_at"]
     if not isinstance(hold_at, dict):
         return hold_at, None
-    if environment in hold_at:
-        return hold_at[environment], environment
+    named = [e for e in environments_of(environment) if e in hold_at]
+    if named:
+        env = min(named, key=lambda e: (hold_at[e], e))
+        return hold_at[env], env
     return min(hold_at.values()), None
 
 
@@ -460,6 +498,8 @@ def match_rules(tool_name, call_text, rules, arguments=None, environment=None):
             if not names & set(r["tools"]):
                 continue
             if not all((lead if m.lower() == full else m.lower()) in text for m in r["match"]):
+                continue
+            if not applies_in(r, environment):
                 continue
             if "argument" not in r:
                 return r
@@ -1040,10 +1080,15 @@ the file; push refuses to undo them until you do.
                    Bash or PowerShell command in Claude Code or Codex.
                    Otherwise a tool's exact name: an SDK agent's
                    function (run_shell) or an MCP tool. Repeat for more.
+  --only-in ENV    Check it only in this environment (prod), worked out
+                   from what the call targets with the map agentx env
+                   writes. A call whose environment is not known is
+                   checked too. Repeat for more.
   --argument NAME  Hold a call by a number in it instead of by words:
                    the argument to read, with --hold-at and one --tool.
   --hold-at N      The number it holds at, or one per environment
-                   (AGENTX_ENVIRONMENT): --hold-at prod=25 --hold-at dev=500.
+                   (agentx env, or AGENTX_ENVIRONMENT): --hold-at prod=25
+                   --hold-at dev=500.
   --currency CODE  The number is money in this currency (USD). For this
                    tool it takes the place of the gateway's money limit,
                    unless a limit the gateway's operator set is lower.
@@ -1186,15 +1231,28 @@ def _describe(rule):
         shown = shown_phrases(rule)
         words = (" that contains %s and" % _joined(('"%s"' % m for m in shown), "and")
                  if shown else "")
-        return "%s%s whose %s is at or above %s" % (
+        return "%s%s whose %s is at or above %s%s" % (
             _joined(("a call to the tool '%s'" % t for t in rule["tools"]), "or"), words,
-            rule["argument"], _hold_at_words(rule["hold_at"], rule.get("currency")))
+            rule["argument"], _hold_at_words(rule["hold_at"], rule.get("currency")),
+            only_in_words(rule))
     if every_call(rule):
-        return "every call to the tool '%s'" % rule["tools"][0]
+        return "every call to the tool '%s'%s" % (rule["tools"][0], only_in_words(rule))
     tools = _joined(("any shell command" if t == SHELL else "a call to the tool '%s'" % t
                      for t in rule["tools"]), "or")
-    return "%s that contains %s" % (tools, _joined(('"%s"' % m for m in shown_phrases(rule)),
-                                                   "and"))
+    return "%s that contains %s%s" % (tools, _joined(('"%s"' % m for m in shown_phrases(rule)),
+                                                     "and"), only_in_words(rule))
+
+
+def only_in_words(rule):
+    """", when it targets prod or its environment is unknown" for a rule with `only_in`, else "".
+    The unknown half is `applies_in`'s (scoped review of 9333cf67: "when it targets prod" alone
+    told a reader an unlabelled call is never checked). 🔴 The website's `describeRule` and the
+    gateway's `_team_rule_only_in_words` say it the same way."""
+    only = rule.get("only_in")
+    if not only:
+        return ""
+    return ", when it targets %s%s its environment is unknown" % (
+        _joined(only, "or"), ", or" if len(only) > 1 else " or")
 
 
 def _sdk_tools_seen(limit=5):
@@ -1915,12 +1973,12 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             return 0
 
         phrases, tools, why, said, stop = [], [], None, None, False
-        argument, hold_ats, money = None, [], {}
+        argument, hold_ats, money, only_in = None, [], {}, []
         i = 0
         while i < len(args):
             a = args[i]
             if a in ("--why", "--said", "--tool", "--argument", "--hold-at", "--currency",
-                     "--currency-field", "--unit", "--recipient"):
+                     "--currency-field", "--unit", "--recipient", "--only-in"):
                 if i + 1 >= len(args):
                     print(_USAGE)
                     return 1
@@ -1933,6 +1991,8 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                     argument = value
                 elif a == "--hold-at":
                     hold_ats.append(value)
+                elif a == "--only-in":
+                    only_in.append(value)
                 elif a in ("--currency", "--currency-field", "--unit", "--recipient"):
                     money[a[2:].replace("-", "_")] = value
                 else:
@@ -1947,9 +2007,16 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             else:
                 phrases.append(a)
             i += 1
+        bad = [e for e in only_in if not ENV_RE.match(e)]
+        if bad:
+            print("--only-in %s: name the environment in lower case, such as --only-in prod"
+                  % bad[0])
+            return 1
+        only_in = list(dict.fromkeys(only_in))
         if argument is not None or hold_ats or money:
             return _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop,
-                                    assume_yes, gateway_url, read_key, money=money)
+                                    assume_yes, gateway_url, read_key, money=money,
+                                    only_in=only_in)
         if not phrases or not why:
             # Say what is missing; the whole help hid it (copy pass).
             print("A team rule needs the words to look for and a reason, for example:")
@@ -1957,7 +2024,9 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             return 1
         tools = list(dict.fromkeys(tools))          # `--tool shell` twice is one tool
         preview = {"tools": tools or [SHELL], "match": phrases}
-        same = existing_team_rule(preview["tools"], phrases, read_team_rules())
+        if only_in:
+            preview["only_in"] = only_in
+        same = existing_team_rule(preview["tools"], phrases, read_team_rules(), only_in=only_in)
         if same is not None:
             _say("This is already a team rule: it asks before %s (%s). See it: "
                  "agentx rule list" % (_describe(same), _added(same)))
@@ -2040,13 +2109,14 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                 lines.append("In Codex, which cannot ask, the call is stopped.")
             else:
                 lines.append("In Codex, which cannot ask, you see a warning and the call runs.")
+        lines += _only_in_lines(only_in, preview["tools"])
         # Before the person's yes, so they can answer no and add the tool's name instead.
         lines += _sdk_tools_hint(preview["tools"])
         if not _confirm(lines, assume_yes):
             return 1
         _agree_before_a_change(gateway_url, read_key)
         rule = add_team_rule(tools or [SHELL], phrases, why, said=said,
-                             where_ask_unsupported="stop" if stop else "warn")
+                             where_ask_unsupported="stop" if stop else "warn", only_in=only_in)
         _say("Added %s, saved in %s. To remove it: agentx rule remove %s"
              % (rule["id"], team_rules_path(), rule["id"]))
         _say("Added by: %s" % (rule["owner"] + " (your git name)" if rule.get("owner")
@@ -2078,6 +2148,46 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             print("   Fix the file by hand (a merge conflict leaves <<<<<<< lines in it), or put "
                   "back the copy git has: git restore %s" % team_rules_path())
         return 1
+
+
+def _only_in_lines(only_in, tools=None):
+    """What `--only-in` adds to the add screen: how a call's environment is worked out, for the
+    kind of call the rule names (a shell command shows its target; an SDK agent's function shows
+    the keys its code uses; an MCP tool shows neither to the hook). That one it cannot work out is
+    checked too is in the rule's own words (`only_in_words`)."""
+    if not only_in:
+        return []
+    from .environments import MAP_FILE, map_state
+    shell = any(t in (SHELL,) + SHELL_TOOLS for t in (tools or [SHELL]))
+    named = [t for t in (tools or []) if t not in (SHELL,) + SHELL_TOOLS]
+    lines = []
+    if shell:
+        lines.append("AgentX works out a shell command's environment from what it targets: a "
+                     "Kubernetes context, a Terraform workspace, an AWS account, or a live or "
+                     "test key it names, using the map in %s, else from AGENTX_ENVIRONMENT."
+                     % MAP_FILE)
+    if named:
+        lines.append("For an SDK agent's function, AgentX works out the environment from the live "
+                     "or test keys its code uses, using the map in %s; for an MCP tool, from "
+                     "AGENTX_ENVIRONMENT." % MAP_FILE)
+    # "A call whose environment it cannot work out is checked too" was here; the rule's own words
+    # say it now (`only_in_words`), so the screen said it twice.
+    state, env_map = map_state()
+    if state == "no file":
+        lines.append("There is no map here yet, so only AGENTX_ENVIRONMENT names one. To start "
+                     "one: agentx env draft")
+    elif state == "read":
+        # A typo, or "production" against a map that says "prod": the rule then never asks
+        # about a call the map places, so the add screen says so.
+        unlisted = [e for e in only_in if e not in env_map]
+        if unlisted:
+            names = _joined(unlisted, "or")
+            lines.append("Your map lists no environment called %s (it lists %s): a call the map "
+                         "places is never in %s, so this rule asks only when a call's "
+                         "environment is unknown, or AGENTX_ENVIRONMENT says %s."
+                         % (names, _joined(sorted(env_map), "and") if env_map else "none",
+                            names, names))
+    return lines
 
 
 def _parse_hold_at(values):
@@ -2158,7 +2268,7 @@ def _money_options(money):
 
 
 def _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop, assume_yes,
-                     gateway_url, read_key, money=None):
+                     gateway_url, read_key, money=None, only_in=None):
     """`agentx rule add --tool T --argument A --hold-at N`: a rule that holds a call whose
     argument is at or above a number, one number or one per environment; with `--currency`, a
     money rule, which also replaces the gateway's default money limit for the tool. Its screen
@@ -2187,19 +2297,26 @@ def _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop, assume
     # The name the tool's calls start with: an MCP tool's bare name, which the hook reads (review:
     # the full mcp__ name was never found in the call's text, so the rule held nothing there).
     match = list(dict.fromkeys(phrases or [_leading_name(tool)]))
-    same = existing_team_rule(tools, match, read_team_rules(), argument=argument)
+    same = existing_team_rule(tools, match, read_team_rules(), argument=argument,
+                              only_in=only_in)
     if same is not None:
         _say("This is already a team rule: it reads %s on %s (%s). See it: agentx rule list"
              % (argument, tool, _added(same)))
         return 1
     cur = money.get("currency")
-    lines = ["About to add a team rule. A gateway holds a call to %s when its %s is at or above %s, "
-             "for you to answer with agentx holds." % (tool, argument,
-                                                       _hold_at_words(hold_at, cur))]
-    if isinstance(hold_at, dict):
+    lines = ["About to add a team rule. A gateway holds a call to %s when its %s is at or above "
+             "%s, for you to answer with agentx holds." % (
+                 tool, argument, _hold_at_words(hold_at, cur))]
+    if only_in:
+        # Its own sentence (scoped review of b362b211): inside the one above, after the numbers,
+        # it made two "when"s and two "its". Same facts as `only_in_words` and `applies_in`.
+        lines[0] += " It checks only a call that targets %s, or whose environment is unknown." % (
+            _joined(only_in, "or"))
+    if isinstance(hold_at, dict) and not only_in:
         # The lowest is said once, in "anywhere else" above (scoped review); this says only how a
-        # deployment names where it runs.
-        lines.append("A deployment names its environment with AGENTX_ENVIRONMENT.")
+        # deployment names where it runs. With --only-in, the lines below say it.
+        lines.append("A call's environment comes from the keys its tool uses, with the map "
+                     "agentx env writes, else from AGENTX_ENVIRONMENT where the agent runs.")
     if cur:
         lines.append("This number is money: for this tool it takes the place of the gateway's "
                      "own money limit, higher or lower, unless a limit the gateway's operator "
@@ -2215,6 +2332,7 @@ def _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop, assume
                          "that window with AGENTX_MONEY_TOTAL_HOURS (0 is off); one that sends "
                          "its records to a control plane does not add them up."
                          % money["recipient"])
+    lines += _only_in_lines(only_in, tools)
     lines += ["A call whose %s is missing or not a number is held too." % argument,
               "Why: %s" % why,
               "The hosted gateway checks it once you send it with agentx rule push; the SDK on "
@@ -2232,7 +2350,7 @@ def _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop, assume
     _agree_before_a_change(gateway_url, read_key)
     rule = add_team_rule(tools, match, why, said=said,
                          where_ask_unsupported="stop" if stop else "warn",
-                         argument=argument, hold_at=hold_at, **money)
+                         argument=argument, hold_at=hold_at, only_in=only_in, **money)
     _say("Added %s, saved in %s. To remove it: agentx rule remove %s"
          % (rule["id"], team_rules_path(), rule["id"]))
     _say("Commit the file, and teammates get the same rule.")
@@ -2268,18 +2386,45 @@ def reason_text(rule, hosted=False):
     shown = shown_phrases(rule)
     if shown:
         text += " This call contains %s." % _joined(('"%s"' % m for m in shown), "and")
+    env_said = environment_says(rule)
+    text += env_said
+    if env_said:
+        # Name the map's own file: with only team-rules.json named, an agent reads "your prod
+        # list" and "the environment map" as that file.
+        text += " The environment map is %s." % (
+            os.environ.get("AGENTX_ENVIRONMENTS_FILE") or "this project's .agentx/environments.json")
     if rule.get(FROM_GATEWAY):
         # Not in this project's file, or (the hook marks it so, with the website's key only) in
         # it exactly as the gateway holds it: the person asked is told where it is changed.
         text += (" Change or switch off this rule at agentx-core.com/app." if hosted else
                  " Your team keeps this rule on its gateway; agentx rule list shows it.")
     elif os.environ.get("AGENTX_TEAM_RULES_FILE"):
-        # The file the hook read, not the default it was moved from (scoped review).
-        text += " It is in %s." % os.environ["AGENTX_TEAM_RULES_FILE"]
+        # The file the hook read, not the default it was moved from. "The rule", not "It":
+        # after the environment sentence, "It" reads as the prod list.
+        text += " The rule is in %s." % os.environ["AGENTX_TEAM_RULES_FILE"]
     else:
-        text += " It is in this project's .agentx/team-rules.json."
+        text += " The rule is in this project's .agentx/team-rules.json."
     return text
 
 
 # Set by the hook on a copy of each rule it took from the gateway, never stored in a file.
 FROM_GATEWAY = "from_gateway"
+# Set by the hook on the matched rule's copy: the call's environment decision
+# (`environments.decide`), so the ask can say why the rule applies here. Never stored.
+ENVIRONMENT = "_environment"
+
+
+def environment_says(rule):
+    """" This rule checks in prod, and wherever the environment is unknown; this call targets
+    prod (kube context prod-us-east is in your prod list)." for a rule with `only_in` whose match
+    carries the decision, else "". Not "only in prod" (scoped review of b362b211): `applies_in`
+    checks an unknown environment too, as the rule's own words say."""
+    d = rule.get(ENVIRONMENT)
+    if not rule.get("only_in") or not d:
+        return ""
+    checks = "This rule checks in %s, and wherever the environment is unknown" % _joined(
+        rule["only_in"], "or")
+    if d.get("environments"):
+        return " %s; this call targets %s (%s)." % (
+            checks, " and ".join(d["environments"]), d["why"])
+    return " %s; it is checked here because %s." % (checks, d["why"])

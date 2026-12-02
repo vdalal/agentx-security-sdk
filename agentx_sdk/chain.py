@@ -44,11 +44,24 @@ PUT, DELETE, ADOPT = "put", "del", "adopt"
 # A row found changed outside the journal just before AgentX wrote it: recorded so a legitimate
 # write afterwards cannot absorb the evidence.
 OUTSIDE = "outside"
+# Written by `compact` after each fold: the new starting snapshot's hash, as a journal entry
+# (table `chain_base`, key the anchor's position). The snapshot then enters the links, so a head
+# saved outside after a fold covers it: an old row edited and the snapshot recomputed no longer
+# passes. It changes no row's state.
+BASE = "base"
+BASE_TABLE = "chain_base"
 
 # Compaction keeps the journal bounded: once it holds this many entries, everything but the
 # newest KEEP is folded into the anchor and a base snapshot of the row state at that point.
 COMPACT_AT = 60000
 KEEP = 20000
+# Heads sent somewhere outside this machine (`agentx record send-head`): their position, link and
+# when. Compaction keeps the newest one's entry, so it stays checkable against the journal; each
+# older one was checked when the next was sent. Past HARD_AT entries compaction folds anyway, so
+# a journal whose heads stopped being sent still stays bounded.
+KEPT_SQL = ("CREATE TABLE IF NOT EXISTS chain_kept (seq INTEGER PRIMARY KEY, link TEXT, at REAL, "
+            "sent_to TEXT)")
+HARD_AT = 3 * COMPACT_AT
 
 
 def _value(v):
@@ -215,7 +228,7 @@ def _replay(conn):
         broken = {"seq": seq0, "why": "the starting snapshot was changed"}
     for t, k, d in base_rows:
         state[(t, k)] = d
-    head, n, expect = (seq0, link, None), 0, seq0 + 1
+    head, n, expect, noted = (seq0, link, None), 0, seq0 + 1, None
     for seq, at, tbl, key, op, digest, stored in conn.execute(
             "SELECT seq, at, tbl, row_key, op, digest, link FROM chain_journal ORDER BY seq"):
         n += 1
@@ -226,13 +239,21 @@ def _replay(conn):
         if broken is None and link != stored:
             broken = {"seq": seq, "why": "a journal entry was changed"}
         link = stored
+        head = (seq, stored, at)
+        if op == BASE:
+            if key == str(seq0):
+                noted = digest
+            continue
         if op == DELETE:
             state[(tbl, key)] = None
         else:
             state[(tbl, key)] = digest
         if op == OUTSIDE:
             outside.add((tbl, key))
-        head = (seq, stored, at)
+    # The snapshot the fold noted in the journal: a snapshot recomputed after an edit to an old
+    # row matches its own hash, not this one. A journal folded before this note existed has none.
+    if broken is None and noted is not None and noted != base:
+        broken = {"seq": seq0, "why": "the starting snapshot was changed"}
     return state, head, broken, n, outside
 
 
@@ -305,6 +326,8 @@ def _verify_reads(conn, tables):
         for tbl, key, op, digest in conn.execute(
                 "SELECT tbl, row_key, op, digest FROM chain_journal WHERE seq > ? ORDER BY seq",
                 (head[0],)):
+            if op == BASE:
+                continue
             state[(tbl, key)] = None if op == DELETE else digest
             if op == OUTSIDE:     # a finding written during the scan is still a finding
                 outside.add((tbl, key))
@@ -337,11 +360,26 @@ def link_at(conn, seq):
         return None
 
 
+def keep_head(conn, seq, link, sent_to, at=None):
+    """Note a head that was sent outside this machine. Never commits."""
+    conn.execute(KEPT_SQL)
+    conn.execute("INSERT OR REPLACE INTO chain_kept (seq, link, at, sent_to) VALUES (?, ?, ?, ?)",
+                 (int(seq), link, at or time.time(), sent_to))
+
+
+def kept_heads(conn):
+    """[(seq, link, at, sent_to)] of the heads sent, oldest first; [] when none were."""
+    if not _has_table(conn, "chain_kept"):
+        return []
+    return [tuple(r) for r in conn.execute("SELECT seq, link, at, sent_to FROM chain_kept ORDER BY seq")]
+
+
 def compact(conn, at=COMPACT_AT, keep=KEEP):
     """Fold all but the newest `keep` entries into the anchor once the journal holds `at`.
     The base snapshot is the row state the FOLDED entries describe (never re-read from the
-    table, so an edit made before compaction is still caught after it). Returns the number of
-    entries folded. Never commits."""
+    table, so an edit made before compaction is still caught after it). Never folds the newest
+    sent head's entry (`chain_kept`) below HARD_AT entries. Returns the number of entries folded.
+    Never commits."""
     if not _journaled(conn):
         return 0
     n = conn.execute("SELECT COUNT(*) FROM chain_journal").fetchone()[0]
@@ -351,6 +389,12 @@ def compact(conn, at=COMPACT_AT, keep=KEEP):
                        (keep,)).fetchone()
     if not cut:
         return 0
+    newest_sent = kept_heads(conn)[-1:]
+    if newest_sent and cut[0] >= newest_sent[0][0] and n < HARD_AT:
+        cut = conn.execute("SELECT seq, link FROM chain_journal WHERE seq < ? ORDER BY seq DESC "
+                           "LIMIT 1", (newest_sent[0][0],)).fetchone()
+        if not cut:
+            return 0
     cut_seq, cut_link = cut
     anchor = conn.execute("SELECT seq, link, base FROM chain_anchor WHERE id = 1").fetchone()
     state = {(t, k): d for t, k, d in conn.execute("SELECT tbl, row_key, digest FROM chain_base")}
@@ -368,6 +412,8 @@ def compact(conn, at=COMPACT_AT, keep=KEEP):
         if next_link(link, tbl, key, op, digest) != stored:
             return 0      # a broken chain is never folded away
         link = stored
+        if op == BASE:
+            continue      # an earlier fold's note; the snapshot below replaces it
         state[(tbl, key)] = None if op == DELETE else digest
         if op == OUTSIDE:     # the finding outlives the folded entry
             findings.add((tbl, key))
@@ -378,7 +424,17 @@ def compact(conn, at=COMPACT_AT, keep=KEEP):
     conn.execute("DELETE FROM chain_findings")
     conn.executemany("INSERT INTO chain_findings (tbl, row_key) VALUES (?, ?)",
                      sorted(findings))
+    base_hash = _base_hash(base_rows, findings)
     conn.execute("UPDATE chain_anchor SET seq = ?, link = ?, base = ? WHERE id = 1",
-                 (cut_seq, cut_link, _base_hash(base_rows, findings)))
+                 (cut_seq, cut_link, base_hash))
     cur = conn.execute("DELETE FROM chain_journal WHERE seq <= ?", (cut_seq,))
-    return cur.rowcount or 0
+    folded = cur.rowcount or 0
+    # The new snapshot into the chain, after the newest entry, so every head from here on covers
+    # it (`_replay` checks the snapshot against this note).
+    last = conn.execute("SELECT link FROM chain_journal ORDER BY seq DESC LIMIT 1").fetchone()
+    prev = last[0] if last else cut_link
+    conn.execute("INSERT INTO chain_journal (at, tbl, row_key, op, digest, link) "
+                 "VALUES (?, ?, ?, ?, ?, ?)",
+                 (time.time(), BASE_TABLE, str(cut_seq), BASE, base_hash,
+                  next_link(prev, BASE_TABLE, str(cut_seq), BASE, base_hash)))
+    return folded

@@ -3,12 +3,13 @@
 The ledger (`.agentx.db`) keeps the shape of each call: argument names, never their values. This
 file, beside it, keeps what the ledger does not, and only when the developer asks for it:
 
-- ``agentx_sdk.task(text, id=None)`` at the start of a task: the request. The protected calls
-  that run after it, in the same thread or async task, belong to it.
-- ``agentx_sdk.reply(text)`` at the end: what the agent told the person. It ends the task, so a
-  later call is not filed under it. With no task running, a reply is not kept: it belongs to none.
-- With a task running, each protected call that ran: its tool, its argument names, and what its
-  ``verify=`` found.
+- ``agentx_sdk.task(text, id=None, by=None)`` at the start of a task: the request, and who asked
+  when given. The protected calls that run after it, in the same thread or async task, belong to it.
+- ``agentx_sdk.reply(text, reasoning=None)`` at the end: what the agent told the person (and, with
+  the setting below, the model's own summary of its reasoning). It ends the task, so a later call is
+  not filed under it. With no task running, a reply is not kept: it belongs to none.
+- With a task running, each protected call that ran: its tool, its agent, its argument names, and
+  what its ``verify=`` found.
 - What the tool declared it changes, when it did (``@agentx_protect(effect="books")``).
 - With ``AGENTX_KEEP_ARG_VALUES=1``: the argument values too, so `agentx match` can check a
   record against what the call asked. Off unless set. A value under a secret's
@@ -50,6 +51,9 @@ WITHHELD = "[withheld]"
 
 # (task id, run id) of the task this context is running, or None.
 _task_var = ContextVar("agentx_task", default=None)
+# The model the running task declared (`task(model=...)`), or None. Written on each ledger row
+# (`db.log_intercept`), not in this file: a model name is not customer data.
+_model_var = ContextVar("agentx_model", default=None)
 # Calls made between tasks (values kept, no task running) are one run per gap. A gap belongs to the
 # session's trace, so calls the agent hands to worker threads or copied contexts (asyncio.to_thread,
 # a framework's executor) stay in it; with no trace, to this context. A gap ends at task(), reply(),
@@ -201,6 +205,11 @@ def current_task():
     """The id of the task this context is running, or None."""
     current = _task_var.get()
     return current[0] if current else None
+
+
+def current_model():
+    """The model the task this context is running declared, or None."""
+    return _model_var.get() if _task_var.get() else None
 
 
 def _now():
@@ -360,29 +369,42 @@ def _cut(target):
         fh.writelines([line for line in head if line is not None] + kept[start:])
 
 
-def task(text, id=None):
+def task(text, id=None, by=None, model=None):
     """Start a task: the request the agent is working on. Calls made after this, in this thread or
     async task, are recorded as part of it until `reply()` or the next `task()`. Returns the task's
-    id (the one given, or a new one).
+    id (the one given, or a new one). `by` is who asked: the person or system that gave the agent
+    the task ("support inbox", "dana@clinic.com"); `agentx match` shows it beside the request.
+    `model` is the model the agent runs on for this task ("claude-opus-5"), as your model client
+    names it: recorded on each call's ledger row, so `agentx audit` can say which models each
+    agent ran on and when that changed.
 
-    Kept only in the local file beside the ledger; nothing is sent anywhere."""
+    The task text and `by` are kept only in the local file beside the ledger; nothing is sent
+    anywhere."""
     from .decorators import trace_id_var, start_secure_session
     task_id = str(id) if id not in (None, "") else uuid.uuid4().hex[:12]
     run_id = uuid.uuid4().hex[:12]
     _task_var.set((task_id, run_id))
+    _model_var.set(str(model)[:200] if model not in (None, "") else None)
     if not trace_id_var.get():
         start_secure_session()
     _end_gap()
-    write_soon(_write, {"kind": "task", "time": _now(), "task": task_id, "run": run_id,
-                        "trace": _trace(), "text": _text(text)}, path())
+    entry = {"kind": "task", "time": _now(), "task": task_id, "run": run_id,
+             "trace": _trace(), "text": _text(text)}
+    if by not in (None, ""):
+        entry["by"] = _text(by)
+    write_soon(_write, entry, path())
     return task_id
 
 
-def reply(text):
+def reply(text, reasoning=None):
     """Record what the agent told the person at the end of the task this context is running: the
     claim `agentx match` checks against the records. Ends the task. Call it in the same thread or
     async task as `task()`: with no task running here, nothing is kept (a reply that belongs to no
     task cannot be checked against one), and stderr says so once.
+
+    `reasoning` is the model's own summary of its reasoning, when your model client gives one: kept
+    only with AGENTX_KEEP_ARG_VALUES=1, like argument values, since it holds what the agent saw.
+    `agentx match` shows it as what the model said its reasoning was, never as why it acted.
 
     Kept only in the local file beside the ledger; nothing is sent anywhere."""
     current = _task_var.get()
@@ -391,8 +413,11 @@ def reply(text):
             _say("[AgentX SDK] agentx_sdk.reply() was called with no task running here, so the reply "
                  "was not kept. Call it in the same thread or async task as agentx_sdk.task().")
         return
-    write_soon(_write, {"kind": "reply", "time": _now(), "task": current[0], "run": current[1],
-                        "trace": _trace(), "text": _text(text)}, path())
+    entry = {"kind": "reply", "time": _now(), "task": current[0], "run": current[1],
+             "trace": _trace(), "text": _text(text)}
+    if reasoning not in (None, "") and keeping_values():
+        entry["reasoning"] = _text(reasoning)
+    write_soon(_write, entry, path())
     _task_var.set(None)
     _end_gap()
 
@@ -707,12 +732,13 @@ def started():
     return None
 
 
-def note_call_later(tool, arguments, read_back=None, raised=None, at=None, effect=None):
+def note_call_later(tool, arguments, read_back=None, raised=None, at=None, effect=None, agent=None):
     """`note_call` in two halves: the line is built now, in the caller's context (the task, the run,
     the time, the argument values as the call had them, the file), and the returned function writes
     it, so it can run on the writer thread without waiting on the event loop. `at` is when the tool
     started (`started()`); now when not given. `effect` is what the tool declared it changes
-    ("books", "cancels"). None when nothing is to be written. Never raises."""
+    ("books", "cancels"). `agent` is the tool's agent_id, so a report can say which agent made the
+    call. None when nothing is to be written. Never raises."""
     try:
         current = _task_var.get()
         keep = keeping_values()
@@ -727,6 +753,8 @@ def note_call_later(tool, arguments, read_back=None, raised=None, at=None, effec
                  "trace": _trace(), "tool": tool, "arg_names": sorted(str(k) for k in args)}
         if effect in EFFECTS:
             entry["effect"] = effect
+        if agent not in (None, ""):
+            entry["agent"] = str(agent)
         if keep:
             # The values now: an agent that reuses one argument object and changes it for its next
             # call would otherwise have the changed value recorded for this one.

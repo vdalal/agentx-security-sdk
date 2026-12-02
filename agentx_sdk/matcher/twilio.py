@@ -28,7 +28,7 @@ ERRORS = {
     30005: "the number is unknown or no longer in service",
     30006: "a landline or a number that cannot take texts",
     30007: "the carrier filtered it",
-    30008: "an unknown error",
+    30008: "an error Twilio could not name",
     30032: "the toll-free number has not been verified",
     30034: "the number is not registered for US texting (A2P 10DLC)",
     63016: "WhatsApp: outside the 24-hour window, a template is needed",

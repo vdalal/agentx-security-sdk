@@ -4951,6 +4951,7 @@ def _audit_json_payload(db_module, opts, inventory=None, log=None):
             "written_by_agentx": row["ours"],
         } for row in log["rows"]]
         _add_unfamiliar(payload, db_module, opts)
+        _add_models_and_results(payload, db_module, opts)
         return payload
 
     payload["tools"] = [{
@@ -4994,7 +4995,21 @@ def _audit_json_payload(db_module, opts, inventory=None, log=None):
         "observed_excluding_ours": row["observed"],
     } for row in inventory["tools"]]
     _add_unfamiliar(payload, db_module, opts)
+    _add_models_and_results(payload, db_module, opts)
     return payload
+
+
+def _add_models_and_results(payload, db_module, opts=None):
+    """`models` (each agent's model labels, first and last call in UTC, calls) and `results`
+    (per agent, calls with a recorded result shape and how many were errors), as the screen's
+    MODELS AND RESULTS section reads them. Empty lists when none; never fails the document."""
+    try:
+        models, results = _models_and_results(db_module, bool((opts or {}).get("with_demo")))
+    except Exception:
+        models, results = [], []
+    payload["models"] = [{"agent": m["agent"], "model": m["model"], "first": _iso(m["first"]),
+                          "last": _iso(m["last"]), "calls": m["calls"]} for m in models]
+    payload["results"] = results
 
 
 def _add_unfamiliar(payload, db_module, opts=None):
@@ -5854,8 +5869,12 @@ def _record_check_head(path, want, tag="ledger"):
         return ("  🚨 Entry #%d no longer matches what you saved: this record was rewritten."
                 % seq, 3)
     if folded and seq <= (folded[0] or 0):
-        return ("     Entry #%d is older than this record keeps, so it cannot be checked."
-                % seq, 0)
+        # Unsure, never a pass: a rewriter can make the record trim past a saved entry, and
+        # `record check` says the same of the newest one in its list.
+        return (_wrap("⚠️  Entry #%d cannot be checked: this record no longer holds it. The record "
+                      "keeps the newest one saved until it holds %s changes, so if this is the "
+                      "newest one you saved, either the agent was that busy or the record was "
+                      "rewritten." % (seq, format(chain.HARD_AT, ",")), "  ", hang="  "), 2)
     return ("  🚨 Entry #%d is missing: this record was rewritten or cut short." % seq, 3)
 
 
@@ -5867,6 +5886,17 @@ def execute_audit_record(args):
     if "--head" in args:
         i = args.index("--head")
         raw = (args[i + 1] if i + 1 < len(args) else "").lstrip("#")
+        # A saved fingerprint ends in `@` and the record it is of (`record save-fingerprint`): not
+        # the hash. `@gateway` is your gateway's record, never this machine's.
+        raw, _, rid = raw.partition("@")
+        # The id only: a whole saved line pasted in quotes carries a tab and the time after it.
+        import re as _re
+        m = _re.match(r"(?:[0-9a-f]{8}|gateway)\b", rid.strip().lower())
+        rid = m.group(0) if m else ""
+        if rid == "gateway":
+            print("\n❌ That fingerprint is your gateway's record, not this machine's. Check it with:\n"
+                  "      agentx record check --gateway --from <the file it is in>", file=sys.stderr)
+            sys.exit(1)
         parts = raw.split(":")
         if len(parts) == 2:
             parts = ["ledger"] + parts            # a bare N:HASH is the call ledger's
@@ -5874,7 +5904,7 @@ def execute_audit_record(args):
             print("\n❌ --head needs the saved entry as it was printed, for example "
                   "ledger:1234:a1b2c3d4e5f6.", file=sys.stderr)
             sys.exit(1)
-        want = (parts[0], int(parts[1]), parts[2].lower())
+        want = (parts[0], int(parts[1]), parts[2].lower(), rid or None)
     print("\nTAMPER RECORD (each change AgentX makes to these files is chained; a change made "
           "any other way shows here)")
     print("=" * 75)
@@ -5896,7 +5926,21 @@ def execute_audit_record(args):
             print("     This shows that a change happened, not who made it.")
             code = 3
         if want and want[0] == tag:
-            line, c = _record_check_head(path, want[1:], tag)
+            from .record_fingerprint import record_id
+            own = record_id((v or {}).get("started"))
+            # Only a record that has an id can be another's: a removed one, one with no tamper
+            # record or none of its own start goes to the check below, which says so (🚨 when gone).
+            if want[3] and own and want[3] != own:
+                # Another folder's or machine's record: checking it against this one reads as a
+                # rewrite that never happened. Unsure, since this record may have been started again.
+                print(_wrap("⚠️  Entry #%d is of record %s, and this folder's %s is %s: it is not "
+                            "checked here. If it was saved from this folder, this record was "
+                            "started again since, which a rewrite can do."
+                            % (want[1], want[3], label.lower(), "record %s" % own),
+                            "  ", hang="  "))
+                code = max(code, 2)
+                continue
+            line, c = _record_check_head(path, want[1:3], tag)
             print(line)
             code = max(code, c)
     print("\n  Save a latest-entry line somewhere this machine's agents cannot reach. Later,")
@@ -7089,6 +7133,12 @@ def _execute_audit_screen(args=None):
         from .baseline import find_unfamiliar
         # `--with-demo` counts our demo and example rows here as on the rest of the screen.
         _print_unfamiliar(find_unfamiliar(db_module.DB_PATH, include_ours=bool(opts.get("with_demo"))))
+    except Exception:
+        pass
+    # WHICH MODEL EACH AGENT RAN ON, and what its calls returned (success or error): silent until
+    # a call names a model or a result was recorded. A fault costs this section only.
+    try:
+        _print_models_and_results(db_module, bool(opts.get("with_demo")))
     except Exception:
         pass
     # 🔴 PROPOSED RULES BELONG ON *THIS* SCREEN, AND A FOUNDER WALK IS WHAT PROVED IT. They
@@ -13965,8 +14015,10 @@ def _demo_next_steps():
     ]
     from .decorators import posture_command_lines
     lines += posture_command_lines("enforce", "       ")
+    from .links import DEMO_HELP_LINE
     lines += [
         "",
+        f" {DEMO_HELP_LINE}",
         f" ▶ Docs: https://agentx-core.com/docs   ·   Bugs / ideas: #bugs-and-feature-requests  {_DISCORD_INVITE}",
     ]
     return lines
@@ -14203,6 +14255,43 @@ def execute_demo(closing=True):
     print("=" * 75)
 
 
+def _models_and_results(db_module, include_ours=False):
+    """(models, results) from the ledger, our demo and example agents left out unless asked."""
+    keep = (lambda a: True) if include_ours else (lambda a: not db_module.is_demo_agent(a))
+    models = [m for m in db_module.models_seen(db_module.DB_PATH) if keep(m["agent"])]
+    results = [r for r in db_module.results_seen(db_module.DB_PATH) if keep(r["agent"])]
+    return models, results
+
+
+def _print_models_and_results(db_module, include_ours=False):
+    """The "MODELS AND RESULTS" section of `agentx audit`: per agent, each model its calls named,
+    with the first and last day, and how many of its recorded results were errors. Prints nothing
+    when no call named a model and no result was recorded."""
+    models, results = _models_and_results(db_module, include_ours)
+    if not models and not results:
+        return False
+    print("  MODELS AND RESULTS, per agent")
+    agents = sorted({m["agent"] for m in models} | {r["agent"] for r in results})
+    for agent in agents:
+        name = agent or "no agent name"
+        mine = [m for m in models if m["agent"] == agent]
+        parts = []
+        for m in mine:
+            first, last = _local_day_and_clock(m["first"])[0], _local_day_and_clock(m["last"])[0]
+            span = first if first == last else "%s to %s" % (first, last)
+            parts.append("%s (%s, %s)" % (m["model"], span, _plural(m["calls"], "call")))
+        line = "%s: %s." % (name, "; ".join(parts)) if parts else "%s: no model named." % name
+        res = next((r for r in results if r["agent"] == agent), None)
+        if res:
+            line += " Results recorded for %s, %d of them errors." % (_plural(res["recorded"], "call"), res["errors"])
+        print(_wrap(line, "    ", hang="  "))
+    if any(len([m for m in models if m["agent"] == a]) > 1 for a in agents):
+        print(_wrap("A model name is the provider's label: a change made without the label moving "
+                    "is not seen here.", "    "))
+    print("")
+    return True
+
+
 def _print_unfamiliar(result):
     """The "UNFAMILIAR IN THE LAST 7 DAYS" section of `agentx audit`, from `baseline.find_unfamiliar` (or the
     demo's rows). Prints nothing and returns False when there is nothing to compare: no calls
@@ -14297,6 +14386,8 @@ def execute_drift_demo():
     print(_wrap("For your own agents (each needs %d calls from before the last %d days):"
                 % (MIN_CALLS_FOR_BASELINE, DEFAULT_RECENT_DAYS), "  "))
     print("      agentx audit")
+    from .links import DEMO_HELP_LINE
+    print(_wrap(DEMO_HELP_LINE, "  "))
     print("=" * 75)
 
 
@@ -14443,6 +14534,8 @@ def execute_evidence_demo():
     # The step before the command: on a machine with no record, agentx evidence lists nothing.
     print("  For your own agents: put @agentx_protect on their tools, run them, then:")
     print("      agentx evidence")
+    from .links import DEMO_HELP_LINE
+    print(_wrap(DEMO_HELP_LINE, "  "))
     print("=" * 75)
 
 
@@ -14743,6 +14836,9 @@ def _print_cli_usage(advanced=False):
     print("  rule        Turn a correction you keep repeating into a team rule: Claude Code asks")
     print("                you first ('rule add \"run_suites.py\" --why \"...\"'; 'rule list', 'rule remove';")
     print("                'rule push' sends them to your gateway, 'rule pull' takes its changes)")
+    print("  env         Which environment a call lands in, from what it targets, so a team rule can")
+    print("                ask only in prod ('env draft' maps this machine's kube contexts, AWS")
+    print("                accounts and Terraform workspaces; 'env check \"COMMAND\"' says where one lands)")
     # In the DEFAULT view, not --advanced, because it is the rung immediately after `demo`
     # and both demo footers now send the reader here. A command the on-ramp names and the
     # help screen hides is unfindable the moment that footer scrolls away.
@@ -14757,11 +14853,20 @@ def _print_cli_usage(advanced=False):
     # now says what it shows and the flag says where the rest is.
     from .decorators import AUDIT_COMMAND_DESCRIPTION, INSIGHTS_SUBJECT, RECORDING_UNIVERSAL
     print("  audit       %s" % AUDIT_COMMAND_DESCRIPTION)
+    print("                (and what each agent started doing in the last 7 days, once it has 20 earlier calls)")
     print("                ('audit --calls' lists them one call at a time; add '--json' for a program)")
     print("                (calls are recorded %s)" % RECORDING_UNIVERSAL)
     print("  evidence    A file for your reviewer: rules in force, calls stopped or flagged, a record link")
     print("                (writes agentx-evidence-<date>.json, or '--out FILE'; '--json' prints it)")
     print("                ('--gateway' writes the file your gateway builds, for every agent on your key)")
+    print("                ('--export FOLDER' saves the file and the records behind it there; schedule it")
+    print("                at least every 30 days, as the record keeps 30 days or 10,000 rows)")
+    print("  record      Save the record's fingerprint outside this machine, and check the record against it")
+    print("                ('record save-fingerprint --to FILE|URL|agentx', daily; 'record check --from FILE';")
+    print("                '--gateway' for your gateway's record)")
+    print("  digest      What each agent did that a person should hear about, sent to a URL: calls stopped,")
+    print("                held or flagged, and anything new ('digest --to URL', daily, a Slack webhook too;")
+    print("                no --to prints it; '--gateway' for your gateway's record)")
     print("  match       Check what your agent was asked, did and said against your records, on this")
     print("                machine: nothing is sent anywhere ('match --demo' shows a practice week;")
     print("                'match --tasks FILE --log FILE --records FILE' checks yours;")
@@ -15027,6 +15132,12 @@ def main():
         execute_import(args[1:])
     elif command == "policies":
         execute_policies(args[1:])
+    elif command == "record":
+        from .record_fingerprint import main as _record_main
+        sys.exit(_record_main(args[1:], resolve_api_key(env) or "", gateway_url))
+    elif command == "digest":
+        from .digest import main as _digest_main
+        sys.exit(_digest_main(args[1:], resolve_api_key(env) or "", gateway_url))
     elif command == "evidence":
         from .evidence import main as _evidence_main
         sys.exit(_evidence_main(args[1:], gateway_url, resolve_api_key(env) or "",
@@ -15095,6 +15206,9 @@ def main():
         from .team_rules import main as _rule_main
         sys.exit(_rule_main(args[1:], gateway_url, resolve_api_key(env) or "",
                             *resolve_admin_key(env)))
+    elif command == "env":
+        from .environments import main as _env_main
+        sys.exit(_env_main(args[1:]))
     elif command in ["status", "inspect"]:
         execute_status_inspection(gateway_url, api_key, mode)
     elif command in ("--version", "version"):

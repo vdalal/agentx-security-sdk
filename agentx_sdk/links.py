@@ -34,3 +34,9 @@ DISCORD_URL = "https://discord.gg/TmQ3TURjwK"
 # destination, printed by a security tool whose whole argument is "check it, do not trust
 # us". The real URL is barely longer and it is checkable.
 GATEWAY_URL = "https://agentx-core.com/gateway"
+
+# Where a person asks for help running AgentX on their own agent: the founders' inbox, which the
+# site already publishes. Printed as the last line of each demo: a person who has just watched it
+# work is the one most likely to want it set up.
+HELP_EMAIL = "founders@agentx-core.com"
+DEMO_HELP_LINE = "Want help running it on your agent? Write to %s." % HELP_EMAIL

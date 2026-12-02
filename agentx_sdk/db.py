@@ -57,7 +57,7 @@ except ImportError:
     _chain = None
 
 # The tables the change journal covers in this file, by key column. See `chain.py`.
-CHAIN_TABLES = {"event_log": "id"}
+CHAIN_TABLES = {"event_log": "id", "digests_sent": "id"}
 
 
 # Ledgers whose change journal this process has already made sure of (`_ensure_chain_once`).
@@ -985,7 +985,27 @@ _EVENT_LOG_COLUMNS = [
     # fetch. Comma-joined, sorted, distinct, at most `_MAX_DEST_HOSTS`; NULL when the call names
     # no recipient. `_dest_domains_value` is the only writer's reader. Appended at the END.
     ("dest_domains",         "TEXT"),
+    # --- THE MODEL THE AGENT RAN ON --------------------------------------------------------
+    #
+    # The provider's label for the model behind this call ("claude-opus-5", "gpt-5"), as the
+    # coding-agent hooks are told it (Claude Code's SessionStart and model-switch events, Codex's
+    # events) or as the developer passes it (`agentx_sdk.task(model=...)`). NULL when nobody said.
+    # Not customer data: a model name, so it lives here and not in the opt-in values file. It
+    # exists so a change of model can be compared before and after, which needs the history
+    # recorded from the start. A change made without the label moving is not seen here.
+    # Appended at the END.
+    ("model",                "TEXT"),
+    # --- WHAT THE CALL RETURNED: ITS SHAPE ONLY --------------------------------------------
+    #
+    # JSON: {"ok": true|false, "size": <characters>, "fields": [<top-level names>]}. Never the
+    # result itself: whether it succeeded, how big it was and, for a result that is an object,
+    # the names of its top-level fields (at most `RESULT_FIELDS_MAX`). Written after the call by
+    # `record_result_shapes` (the coding-agent hooks learn the result only then), through the
+    # change journal like any other write. NULL when no result was seen. Appended at the END.
+    ("result_shape",         "TEXT"),
 ]
+
+RESULT_FIELDS_MAX = 20
 
 # The statuses a ledger row can carry that a person can be asked about: we had an opinion,
 # and either stopped the call (CHALLENGED) or let it run and said so (WOULD_BLOCK). NOT
@@ -5346,7 +5366,7 @@ def _bump_audit_counters(tool_name, stats, in_audit):
 def record_call(trace_id, agent_id, tool_name, arguments=None, stats=None, stats_lock=None,
                 in_audit=False, description=None, matched_rule=None, uncompared_rule=None,
                 row_cap=None, reversibility=None, unsized_write=False, declared_args=None,
-                dest_arguments=None):
+                dest_arguments=None, model=None):
     """P-92: record ONE call that passed, in ANY posture. Best-effort, never raises.
 
     `declared_args`: the argument names the tool's schema declared (MCP door), so the hosts
@@ -5461,13 +5481,256 @@ def record_call(trace_id, agent_id, tool_name, arguments=None, stats=None, stats
                       tool_name, arguments if dest_arguments is None else dest_arguments,
                       declared_args),
                   dest_domains=_dest_domains_value(
-                      arguments if dest_arguments is None else dest_arguments))
+                      arguments if dest_arguments is None else dest_arguments),
+                  model=model)
+
+
+def _task_model():
+    """The model the running task declared (`agentx_sdk.task(model=...)`), or None. Read late,
+    so this module never imports the run file's at load. Never raises."""
+    try:
+        from . import runs
+        return runs.current_model()
+    except Exception:
+        return None
+
+
+def record_result_shapes(shapes, path=None):
+    """Write each call's result shape onto its row: `shapes` maps a trace id to the shape dict
+    (`result_shape`'s column comment). Only rows with no shape yet are written, each through the
+    change journal, so `verify` reads it as the record's own write. Returns the number of rows
+    written; 0 when the ledger is missing; None when the write did not commit (a locked ledger),
+    so the caller keeps the shapes for next time. Never raises."""
+    p = path or DB_PATH
+    if not shapes or not os.path.exists(p):
+        return 0
+    written = 0
+    try:
+        with _connection(p) as conn:
+            for trace, shape in shapes.items():
+                ids = [r[0] for r in conn.execute(
+                    "SELECT id FROM event_log WHERE trace_id = ? AND result_shape IS NULL", (trace,))]
+                if not ids:
+                    continue
+                _guard(conn, ids)
+                conn.execute("UPDATE event_log SET result_shape = ? WHERE id IN (%s)"
+                             % ",".join("?" * len(ids)), [json.dumps(shape, sort_keys=True)] + ids)
+                _journal(conn, ids)
+                written += len(ids)
+            conn.commit()
+    except Exception:
+        return None             # nothing committed: the rows counted so far were rolled back
+    return written
+
+
+def models_seen(path=None, since=None):
+    """[{"agent", "model", "first", "last", "calls"}] from the rows that name a model, newest last
+    per agent; [] when none do (or the ledger predates the column). `first`/`last` are epoch
+    seconds. `since` (epoch seconds) leaves out older rows."""
+    p = path or DB_PATH
+    if not os.path.exists(p):
+        return []
+    try:
+        with _calls_connection(p) as conn:
+            sql = ("SELECT agent_id, model, MIN(timestamp), MAX(timestamp), COUNT(*) FROM event_log "
+                   "WHERE model IS NOT NULL AND model != ''")
+            args = []
+            if since is not None:
+                sql += " AND timestamp >= ?"
+                args.append(since)
+            rows = conn.execute(sql + " GROUP BY agent_id, model ORDER BY agent_id, MIN(timestamp)",
+                                args).fetchall()
+    except Exception:
+        return []
+    return [{"agent": a or "", "model": m, "first": f, "last": l, "calls": n} for a, m, f, l, n in rows]
+
+
+# --- digests sent (`agentx digest`) -------------------------------------------------------------
+# One row per digest sent: when, which record it covered ("local" or "gateway"), where it went and
+# how many things it named. Where it went is a URL's host plus `dest_id`, the first 12 hex of the
+# URL's sha256: the rest of a webhook URL is its secret, and two Slack channels share one host
+# (hooks.slack.com), so the host alone would make one channel's digest start where the other's
+# ended. In the change journal (CHAIN_TABLES), so "who was told, and when" is as tamper-evident as
+# the calls it is about. The latest row per (record, dest_id) is where the next digest starts.
+DIGESTS_SQL = ("CREATE TABLE IF NOT EXISTS digests_sent (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+               "at REAL, record TEXT, dest_host TEXT, dest_id TEXT, items INTEGER, since REAL)")
+
+
+def record_digest(record, dest_host, dest_id, items, since, path=None, at=None):
+    """Note one digest sent, ending at `at` (where it counted up to; the next one starts there, so
+    a call recorded while it was being sent is in the next one). Returns True when the row landed.
+    Never raises. The change journal is
+    written in the same transaction when it can be; one that cannot be written never costs the row
+    (`agentx audit --record` then says the row is unrecorded, as `_journal` does for calls)."""
+    p = path or DB_PATH
+    try:
+        with _connection(p) as conn:
+            conn.execute(DIGESTS_SQL)
+            conn.commit()
+            try:
+                _chain.ensure(conn, CHAIN_TABLES)
+            except Exception:
+                pass
+            cur = conn.execute("INSERT INTO digests_sent (at, record, dest_host, dest_id, items, since) "
+                               "VALUES (?, ?, ?, ?, ?, ?)",
+                               (time.time() if at is None else at, record, dest_host, dest_id,
+                                int(items), since))
+            try:
+                _chain.record(conn, "digests_sent", "id", [cur.lastrowid])
+            except Exception:
+                pass
+            conn.commit()
+        return True
+    except Exception:
+        return False
+
+
+def last_digest_at(record, dest_id, path=None):
+    """When the last digest of `record` went to `dest_id` (epoch seconds), or None."""
+    p = path or DB_PATH
+    if not os.path.exists(p):
+        return None
+    try:
+        with _connection(p) as conn:
+            r = conn.execute("SELECT MAX(at) FROM digests_sent WHERE record = ? AND dest_id = ?",
+                             (record, dest_id)).fetchone()
+            return r[0] if r else None
+    except Exception:
+        return None
+
+
+def digests_sent(path=None, limit=200):
+    """[{"at", "record", "to", "items", "since"}], newest first; [] when none (or no table). `to`
+    is the host only."""
+    p = path or DB_PATH
+    if not os.path.exists(p):
+        return []
+    try:
+        with _connection(p) as conn:
+            rows = conn.execute("SELECT at, record, dest_host, items, since FROM digests_sent "
+                                "ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+    except Exception:
+        return []
+    return [{"at": a, "record": r, "to": h, "items": n, "since": s} for a, r, h, n, s in rows]
+
+
+def digest_counts(since, path=None, until=None):
+    """{agent: {"calls", "stopped", "held", "flagged", "stopped_tools", "held_tools",
+    "flagged_tools"}} for the calls recorded at or after `since` and before `until` (epoch seconds;
+    the next digest starts at `until`, so a call is in exactly one), sorted the way the
+    evidence file counts them: held = HELD (waiting for a person), flagged = would have been stopped
+    while watching (it ran), not run = REFUSED or HALTED (counted nowhere here), stopped = every
+    other call AgentX had an opinion about. `<kind>_tools`: that kind's tools, most first, at most
+    3, kept apart so a stopped tool never reads as a held one. Our own demo and example agents are
+    left out. {} when there is no ledger; None when it could not be read, which a digest must never
+    send as "nothing happened"."""
+    p = path or DB_PATH
+    if not os.path.exists(p):
+        return {}
+    clause, params = _our_agents_clause(negate=True)
+    try:
+        with _calls_connection(p) as conn:
+            upto, upto_params = ("AND timestamp < ? ", [until]) if until is not None else ("", [])
+            rows = conn.execute("SELECT agent_id, status, tool_name FROM event_log WHERE timestamp >= ? "
+                                + upto + "AND " + clause, [since] + upto_params + params).fetchall()
+    except Exception:
+        return None
+    out, tools = {}, {}
+    for agent, status, tool in rows:
+        a = out.setdefault(agent or "", {"calls": 0, "stopped": 0, "held": 0, "flagged": 0, "stopped_tools": [],
+                                         "held_tools": [], "flagged_tools": []})
+        a["calls"] += 1
+        if status == HELD_STATUS:
+            kind = "held"
+        elif status == WOULD_BLOCK_STATUS:
+            kind = "flagged"
+        elif status in _NOT_AN_OPINION_STATUSES:
+            kind = None
+        else:
+            kind = "stopped"
+        if kind:
+            a[kind] += 1
+        if kind and tool:
+            per = tools.setdefault((agent or "", kind), {})
+            per[tool] = per.get(tool, 0) + 1
+    for (agent, kind), counts in tools.items():
+        out[agent][kind + "_tools"] = [t for t, _n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]]
+    return out
+
+
+def record_started(path=None):
+    """The first moment this ledger can speak for (epoch seconds), or None: the earlier of when its
+    change journal began and its oldest call. Both, because a ledger written before the journal
+    existed had its journal start later than its rows (adoption), and a ledger set aside as
+    unreadable, or deleted, starts again with both later than the old one's."""
+    p = path or DB_PATH
+    if not os.path.exists(p):
+        return None
+    found = []
+    try:
+        with _calls_connection(p) as conn:
+            for sql in ("SELECT started FROM chain_anchor WHERE id = 1", "SELECT MIN(timestamp) FROM event_log"):
+                try:
+                    r = conn.execute(sql).fetchone()
+                except sqlite3.Error:
+                    continue
+                if r and r[0] is not None:
+                    found.append(r[0])
+    except Exception:
+        return None
+    return min(found) if found else None
+
+
+def iter_call_rows(path=None):
+    """Every call row the ledger holds, oldest first, as {column: value} (the shape the ledger
+    keeps, never a value it does not): for `agentx evidence --export`. Nothing when the ledger is
+    missing."""
+    p = path or DB_PATH
+    if not os.path.exists(p):
+        return
+    with _calls_connection(p) as conn:
+        cur = conn.execute("SELECT * FROM event_log ORDER BY id")
+        names = [d[0] for d in cur.description]
+        for r in cur:
+            yield dict(zip(names, r))
+
+
+def results_seen(path=None, since=None):
+    """[{"agent", "recorded", "errors"}]: per agent, how many calls have a result shape and how
+    many of those were errors; [] when none have one (or the ledger predates the column)."""
+    p = path or DB_PATH
+    if not os.path.exists(p):
+        return []
+    try:
+        with _calls_connection(p) as conn:
+            sql = "SELECT agent_id, result_shape FROM event_log WHERE result_shape IS NOT NULL"
+            args = []
+            if since is not None:
+                sql += " AND timestamp >= ?"
+                args.append(since)
+            rows = conn.execute(sql, args).fetchall()
+    except Exception:
+        return []
+    out = {}
+    for agent, raw in rows:
+        try:
+            ok = bool(json.loads(raw).get("ok"))
+        except Exception:
+            continue
+        rec = out.setdefault(agent or "", {"agent": agent or "", "recorded": 0, "errors": 0})
+        rec["recorded"] += 1
+        rec["errors"] += 0 if ok else 1
+    return [out[a] for a in sorted(out)]
 
 
 def log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, status, tokens=None, time_saved=None,
                   arg_names=None, amount=0.0, target_class=None, challenge_issued=None,
                   quantity=0.0, posture=None, rule_uncompared=None, row_cap=None,
-                  reversibility=None, dest_hosts=None, dest_domains=None):
+                  reversibility=None, dest_hosts=None, dest_domains=None, model=None):
+    # `model`: the provider's model label. None reads the one the running task declared
+    # (`agentx_sdk.task(model=...)`), so every door that writes through here carries it.
+    if model is None:
+        model = _task_model()
     # `dest_hosts`: ALREADY reduced to hosts by `_dest_hosts_value`, same contract as the
     # shape parameters below. Never pass a URL or an argument value here.
     # `dest_domains`: ALREADY reduced to recipient domains by `_dest_domains_value`. Never an
@@ -5587,7 +5850,7 @@ def log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, status,
                     # `_marks` and nowhere else. The shape-only rung (no marks) keeps the
                     # shape on a ledger that predates every mark column; the legacy insert
                     # below the loop is the last resort, and its error still propagates.
-                    _marks = (("dest_domains", dest_domains), ("dest_hosts", dest_hosts),
+                    _marks = (("model", model), ("dest_domains", dest_domains), ("dest_hosts", dest_hosts),
                               ("reversibility", reversibility),
                               ("row_cap", row_cap), ("rule_uncompared", rule_uncompared))
                     _shape_cols = ("arg_names", "amount", "target_class", "challenge_issued",

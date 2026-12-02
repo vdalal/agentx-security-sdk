@@ -26,6 +26,8 @@ TASK_COLUMNS = {
     "id": ("task_id", "ticket_id", "ticket", "request_id", "id"),
     "time": ("time_utc", "time", "timestamp", "created_at", "created", "requested_at", "date"),
     "text": ("request", "text", "task", "body", "message", "description", "subject"),
+    # who asked: shown beside the request, never used to decide anything
+    "by": ("requested_by", "asked_by", "requester"),
 }
 LOG_COLUMNS = {
     "run_id": ("run_id", "session_id", "session", "trace_id", "id"),
@@ -190,8 +192,9 @@ def read_tasks(path, mapping=None):
         tid = _get(r, cols, "id")
         if tid in (None, ""):
             continue
+        by = _get(r, cols, "by")
         out.append(core.Task(str(tid), core.parse_time(_get(r, cols, "time"), tz if tz is not None else core.parse_offset("UTC")),
-                             _get(r, cols, "text") or "", r))
+                             _get(r, cols, "text") or "", r, by=str(by).strip() if by not in (None, "") else None))
     return out
 
 

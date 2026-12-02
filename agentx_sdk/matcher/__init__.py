@@ -16,6 +16,7 @@ import time
 
 from . import adapters, core, report
 from . import calendar as _calendar
+from . import cause as _cause
 
 DEMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo")
 DEMO_FILES = {"tasks": "tasks.csv", "log": "agent_log.jsonl", "records": "crm_history.csv"}
@@ -57,6 +58,11 @@ def load_mapping(path):
                       ("undo_tools", "cancel_appointment")):
         if key in data and not (isinstance(data[key], list) and all(isinstance(t, str) for t in data[key])):
             raise adapters.InputError('%s: "%s" must be a list of tool names, like ["%s"]' % (path, key, like))
+    own = data.get("own_numbers")
+    if own is not None and not (isinstance(own, list) and all(isinstance(n, (str, int)) and not isinstance(n, bool)
+                                                              for n in own)):
+        raise adapters.InputError('%s: "own_numbers" must be a list of your own and test phone numbers, like '
+                                  '["+14155550100"]' % path)
     if data.get("agent_account") is not None and not isinstance(data["agent_account"], (str, int)):
         raise adapters.InputError('%s: "agent_account" must be the account name as text' % path)
     if "owner" in data and not (isinstance(data["owner"], str)
@@ -255,6 +261,9 @@ def run(tasks_path=None, log_path=None, records_path=None, mapping=None, adapter
             continue        # nothing in these records for this check to read
         result.checks_ran.append((name, getattr(check_table[name], "title", name)))
         findings.extend(got)
+    # Who most likely caused each item, once every list and check has run (cause.py's rules).
+    _cause.label(result.items + findings, settings, mapping)
+    result.counts["by_cause"] = _cause.by_cause(result.items + findings)
     if by_booking:
         # One double booking can show three ways: the agent's two calls ("Done twice") and the
         # calendar's own two checks. Said, so the reader sees one problem, not three.
@@ -317,8 +326,10 @@ def _shown(path):
 
 
 def main(argv=None):
-    """Returns the exit code: 0 when nothing was found, 1 when anything is listed or unsure, 2 on a
-    usage or file problem (so a scheduled run can tell the three apart)."""
+    """Returns the exit code: 0 when nothing was found, 1 when anything that may be the agent's is
+    listed or anything is unsure, 2 on a usage or file problem (so a scheduled run can tell the three
+    apart). Findings the carrier, the platform or a person caused are listed but exit 0, so a CI step
+    fails only on what may be the agent's."""
     argv = list(sys.argv[1:] if argv is None else argv)
     args = _parser().parse_args(argv)
     if args.window is not None and args.window < 0:
@@ -373,6 +384,7 @@ def main(argv=None):
     # finish, and events that could not be compared with the rest count as found.
     if report.nothing_checked(result, findings):
         return 2
-    found = (sum(result.counts.get(k, 0) for k, _t in core.LISTS) + len(findings) + result.counts.get("unsure", 0)
+    everything = result.items + findings
+    found = (len(_cause.counted(everything)) + sum(1 for i in everything if i.unsure)
              + len(result.checks_failed) + result.counts.get("events_apart", 0))
     return 1 if found else 0

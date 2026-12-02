@@ -1,4 +1,4 @@
-__version__ = "0.5.14"
+__version__ = "0.5.15"
 # 🔴 0.5.0, NOT 0.4.32, BECAUSE THE DEFAULT POSTURE FLIPPED. A keyless install that upgrades
 # across this line goes from blocking every catch to recording it and letting the call run.
 # No API changed, so a patch number would have been "honest" and would have told an
@@ -10,7 +10,7 @@ __version__ = "0.5.14"
 # The BUILD stamps the upload day into the package (build_stamp.py), so this in-tree
 # value is never hand-edited and does not move with __version__; it is only the
 # default a source checkout reads, and what the staleness tests read.
-__released__ = "2026-11-29"
+__released__ = "2026-12-01"
 
 # The rule "never ship SDK source under a version that is ALREADY published" still
 # stands; what is gone is the hand-maintained `__published__` constant that used to

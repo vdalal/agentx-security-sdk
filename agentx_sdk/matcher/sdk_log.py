@@ -78,10 +78,12 @@ def read(file_path):
         kind = e.get("kind")
         if kind == "task" and e.get("task") not in (None, ""):
             tid = str(e["task"])
+            by = e.get("by") if isinstance(e.get("by"), str) and e.get("by").strip() else None
             if tid not in tasks:
-                tasks[tid] = core.Task(tid, core.parse_time(e.get("time"), utc), e.get("text") or "", e)
+                tasks[tid] = core.Task(tid, core.parse_time(e.get("time"), utc), e.get("text") or "", e, by=by)
             else:
                 tasks[tid].text = e.get("text") or tasks[tid].text      # the latest words for one id
+                tasks[tid].by = by or tasks[tid].by
             g = group(e)
             g["started"] = True
             g["time"] = core.parse_time(e.get("time"), utc)
@@ -101,10 +103,12 @@ def read(file_path):
             call.read_back = e.get("read_back")
             call.raised = _raised_text(e.get("raised"))
             call.effect = e.get("effect") if e.get("effect") in runs_module.EFFECTS else None
+            call.agent = e.get("agent") if isinstance(e.get("agent"), str) and e.get("agent") else None
             g["calls"].append(call)
         elif kind == "reply":
             g = group(e)
             g["reply"] = e.get("text") or ""
+            g["reasoning"] = e.get("reasoning") if isinstance(e.get("reasoning"), str) else ""
 
     runs, dropped_tasks, dropped_calls, headless = [], 0, 0, 0
     dropped_ids, kept_ids = set(), set()
@@ -132,6 +136,7 @@ def read(file_path):
         runs.append(core.Run(rid, g["task"], g["time"], g["calls"], g["reply"], {"from": "sdk"},
                              untasked=not g["task"]))
         runs[-1].clock_assumed = g.get("clock_assumed", False)
+        runs[-1].reasoning = g.get("reasoning") or ""
     for tid in dropped_ids - kept_ids:
         tasks.pop(tid, None)
 

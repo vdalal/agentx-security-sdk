@@ -636,11 +636,14 @@ def maybe_emit_nudge(session_stats):
         now = time.time()
         if _should_emit_nudge(session_stats, state, now):
             print("─" * 60)
-            print(" ▶ That was the keyless Shield: it blocked the call AND coached your")
-            print("   agent to self-correct. Recover (gateway + key)")
-            print("   adds the judge that catches what keywords miss, auto-runs the retry,")
-            print("   and escalates the biggest calls to a human.")
-            print("   Unlock Recover: agentx-core.com/#request-access")
+            # No tier names (a stranger has never read them), and the link the reader of this
+            # line can use: a free key is self-serve at /gateway; #request-access now lands on
+            # the engineering-team offer.
+            print(" ▶ That was AgentX on this machine: it blocked the call and told your")
+            print("   agent what to do instead. With a free AgentX key, your gateway also")
+            print("   holds the biggest calls for a person and writes the file a security")
+            print("   reviewer asks for.")
+            print("   Get a key: agentx-core.com/gateway")
             print(f"   Community: {DISCORD_URL}")
             state["last_nudge_ts"] = now
             changed = True

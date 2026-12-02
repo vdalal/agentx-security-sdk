@@ -291,7 +291,9 @@ RULE_CHANGE_ID = "team-rule-changes"
 
 
 _CLI_NAMES = {"agentx", "agentx.exe", "agentx.cmd", "agentx_sdk.cli"}
+_TS_CLI_NAMES = {"agentx-security-sdk", "agentx-security-sdk.cmd"}
 TEAM_RULES_SHOWN = ".agentx/team-rules.json"
+ENV_MAP_SHOWN = ".agentx/environments.json"
 _REDIRECT_WORD_ENDS = " \t\r\n;&|()<>\"'$`"
 
 
@@ -364,13 +366,39 @@ def _redirect_targets_every_gt(lowered):
     return out, unread
 
 
+def _names_the_cli(tokens):
+    """True when a word of the command is the agentx CLI. A bare name (`agentx`, `agentx_sdk.cli`)
+    counts anywhere, as before (a wrapper, a subshell, `py -m`), and so does a path to the program
+    (`.../agentx.exe`). A path whose last part is a bare `agentx` may be a folder of that name
+    (`git -C C:\\Projects\\agentX add ...` named git's working folder and was asked about): it
+    counts only when `rule` follows within three words, as it does after the program."""
+    import re
+    for i, t in enumerate(tokens):
+        # The TypeScript package's CLI writes the same environment map (`npx
+        # @agentx-core/security-sdk env set`, or its installed `agentx-security-sdk`).
+        if "@agentx-core/security-sdk" in t:
+            return True
+        parts = re.split(r"[\\/]", t)
+        name = parts[-1]
+        if name in _TS_CLI_NAMES:
+            return True
+        if name not in _CLI_NAMES:
+            continue
+        following = tokens[i + 1:i + 4]
+        if len(parts) == 1 or name != "agentx" or "rule" in following or "env" in following:
+            return True
+    return False
+
+
 def _rule_change_rule(command):
     """The built-in team rule a command that changes the team rules matches, or None.
 
     THE RULE IS THE WORDS, NOT A SPELLING: the command holds the CLI (a word whose own name is
     `agentx`, `agentx.exe` or `agentx_sdk.cli`, so not a folder in a path), `rule`, and `add` or
     `remove` in any order, or `pull` as the subcommand; or it names `team-rules.json` with some shell writes,
-    such as rm, > and git checkout. Every spelling has those words (a wrapper, a subshell, a
+    such as rm, > and git checkout. The same for the environment map, which decides where a rule
+    kept to one environment applies: `agentx env set` or `remove`, or shell writes to
+    `environments.json`. Every spelling has those words (a wrapper, a subshell, a
     quoted path, flags anywhere), and the check is linear on any input. Two spelling patterns
     were tried first: one missed the wrappers, the next took minutes on a crafted command, past
     the hook's timeout, which fails open. What it costs: a command that only mentions the words
@@ -389,7 +417,7 @@ def _rule_change_rule(command):
     tokens = [t for t in _RULE_CHANGE_RE.split(lowered) if t]
     # A token's own name, so a folder in a path (".agentx/", "agentx-rules") is not the CLI.
     names = {re.split(r"[\\/]", t)[-1] for t in tokens}
-    cli = bool(names & _CLI_NAMES)
+    cli = _names_the_cli(tokens)
     # `pull` rewrites the file too (code review): the agent's key can change the gateway's list,
     # and a pull then writes that into the committed file. Only as the subcommand, the first word
     # after `rule` that is not a flag, as `team_rules.main` reads it (it drops `--yes` from
@@ -402,20 +430,59 @@ def _rule_change_rule(command):
             if after and after[0] == "pull":
                 pulls = True
     changes = cli and "rule" in names and (bool(names & {"add", "remove"}) or pulls)
-    # Some shell writes to the rules file, such as rm, > and git checkout. A `>` counts when the
-    # file is what it writes to, or when where it writes cannot be read (a quote or `$` in it);
-    # `cat .agentx/team-rules.json 2>&1` reads the file.
+    # The environment map decides where a rule kept to one environment applies, so changing it is
+    # changing the rule: `agentx env set` / `remove` as the subcommand.
+    moves_env = cli and any(
+        t == "env" and [u for u in tokens[i + 1:] if not u.startswith("-")][:1] in (["set"],
+                                                                                   ["remove"])
+        for i, t in enumerate(tokens))
+    # Some shell writes to the rules file or the map, such as rm, > and git checkout. A `>`
+    # counts when the file is what it writes to, or when where it writes cannot be read (a
+    # quote or `$` in it); `cat .agentx/team-rules.json 2>&1` reads the file.
     targets, unread = _redirect_targets(lowered)
     redirected = {re.split(r"[\\/]", t)[-1] for t in targets}
-    writes_file = "team-rules.json" in names and (
-        "team-rules.json" in redirected or unread
-        or bool(names & {"rm", "del", "erase", "remove-item", "mv", "move",
-                                        "move-item", "cp", "copy", "copy-item", "tee",
-                                        "checkout", "restore", "set-content", "out-file",
-                                        "clear-content", "truncate"})
-        or ("sed" in names and "-i" in names))
+
+    def writes(named, written):
+        return named and (
+            written or unread
+            or bool(names & {"rm", "del", "erase", "remove-item", "mv", "move",
+                             "move-item", "cp", "copy", "copy-item", "tee",
+                             "checkout", "restore", "set-content", "out-file",
+                             "clear-content", "truncate"})
+            or ("sed" in names and "-i" in names))
+    writes_file = writes("team-rules.json" in names, "team-rules.json" in redirected)
+    # The map by its path, not its file name: an app's own src/environments.json is no map, and
+    # stopping `cp config/environments.json dist/` in auto mode would break builds.
+    def norm(p):
+        # One spelling per path: either slash, no `//`, no `./` segment, no leading `./`.
+        p = re.sub(r"/+", "/", p.replace("\\", "/"))
+        p = re.sub(r"(?:^|/)\./", lambda m: m.group(0)[:-2] or "", p)
+        return p[2:] if p.startswith("./") else p
+
+    moved = norm((os.environ.get("AGENTX_ENVIRONMENTS_FILE") or "").lower())
+    # `cd .agentx && rm environments.json` names the map by its bare name: counted only when the
+    # command also names the .agentx folder, so an app's own root-level environments.json is not.
+    in_agentx = any(norm(t).rstrip("/").split("/")[-1] == ".agentx" for t in tokens)
+
+    def is_map(t):
+        t = norm(t)
+        if t.endswith(".agentx/environments.json") or (in_agentx and t == "environments.json"):
+            return True
+        # A moved map, written relative where the variable is absolute or the other way round.
+        return bool(moved and (t == moved or moved.endswith("/" + t) or t.endswith("/" + moved)))
+    writes_map = writes(any(is_map(t) for t in tokens), any(is_map(t) for t in targets))
     if not (changes or writes_file):
-        return None
+        if not (moves_env or writes_map):
+            return None
+        # No y/N to answer here: `agentx env set` saves at once, so no --yes note.
+        return {"id": RULE_CHANGE_ID, "tools": ["shell"], "match": ["agentx env"],
+                "why": "changing the environment map, which decides where a team rule applies, "
+                       "needs your own go-ahead, not the agent's",
+                "where_ask_unsupported": "stop", "action": "ask", "builtin": True,
+                "found": ("names agentx env set or remove" if moves_env else
+                          "names %s with a command that can write it, such as rm, > or git "
+                          "checkout" % ENV_MAP_SHOWN),
+                "note": None}
     # `builtin` and `found`: the person asked did not write this rule, and the command may not
     # hold its `match` words (`rm .agentx/team-rules.json`), so the reason says what was found.
     return {"id": RULE_CHANGE_ID, "tools": ["shell"], "match": ["agentx rule"],
@@ -472,6 +539,23 @@ def _team_answer(rule, harness, answer, event=None, command=None, tool=None):
     return dict(answer or {}, hookSpecificOutput={
         "hookEventName": "PreToolUse", "permissionDecision": "ask",
         "permissionDecisionReason": reason}), "ask"
+
+
+def _environment_for(command, event, project):
+    """The call's environment decision (`environments.decide`): from what a shell command
+    targets, run in the folder the event names; a tool call shows no target here, so it reads
+    the declared AGENTX_ENVIRONMENT, as before. The map is the project's. Never raises."""
+    from . import environments
+    try:
+        cwd = (event or {}).get("cwd")
+        if not (isinstance(cwd, str) and os.path.isdir(cwd)):
+            cwd = project
+        if command:
+            return environments.for_command(command, cwd=cwd, project=project)
+        return environments.for_keys([], sources=set(), project=project)
+    except Exception:
+        return {"environments": [], "source": "unknown", "mismatch": None,
+                "why": "the environment could not be worked out, %s" % environments.EVERYWHERE}
 
 
 def _with_message(answer, messages):
@@ -571,9 +655,22 @@ def decide(event, posture=None, harness="claude"):
             once.append(("agentx-environment", "AgentX: AGENTX_ENVIRONMENT=%r is not used: use "
                          "a short lower-case name such as prod or dev. A team rule with a "
                          "number per environment uses its lowest until then." % _env_raw[:40]))
-        team = (_rule_change_rule(query) if shell else None) or \
-            team_rules.match_rules(tool_key, query, rules, arguments=arguments,
-                                   environment=team_rules.environment_here())
+        # The environment comes from what the call targets (a kube context, a Terraform
+        # workspace, an AWS profile, a live or test key), through the map in
+        # .agentx/environments.json; without a map, from AGENTX_ENVIRONMENT as before.
+        env_decision = _environment_for(query if shell else None, event, project)
+        if env_decision.get("mismatch"):
+            once.append(("environment-mismatch", "AgentX: %s." % env_decision["mismatch"]))
+        builtin = _rule_change_rule(query) if shell else None
+        matched = team_rules.match_rules(tool_key, query, rules, arguments=arguments,
+                                         environment=env_decision["environments"] or None)
+        team = builtin or matched
+        if builtin and matched:
+            # One ask covers the whole command, so it names both: asked about the map alone, a yes
+            # to an env-map change joined to a prod delete would run the delete the team asks
+            # about without the person hearing of that rule.
+            team = dict(builtin, found="%s, and it also matches your team's rule (%s)"
+                        % (builtin["found"], matched["why"].rstrip(".")))
         if (team is not None and not team.get("builtin") and not team.get(team_rules.FROM_GATEWAY)
                 and _hosted_key() and _held_on_gateway_as_here(team, rules_path)):
             # The file holds the gateway's rule word for word (after `agentx rule pull`, or a
@@ -594,6 +691,10 @@ def decide(event, posture=None, harness="claude"):
             once.append(("team-rules-damaged", "AgentX: %s could not be read, so %s until it "
                          "is fixed (agentx rule list says why)." % (rules_path, what)))
         if team is not None:
+            if not team.get("builtin"):
+                # After the word-for-word check above: this copy carries the decision only so
+                # the ask can say why a rule kept to one environment applies here.
+                team = dict(team, **{team_rules.ENVIRONMENT: env_decision})
             command = query if shell else None
             stop_answer, stop_outcome = _team_answer(team, harness, None, event,
                                                      command=command, tool=tool_key)
@@ -605,6 +706,10 @@ def decide(event, posture=None, harness="claude"):
                 answer, outcome = _team_answer(team, harness, answer, event, command=command,
                                                tool=tool_key)
             team_rules.log_team_rule_use(team["id"], outcome, harness, path=rules_path)
+            if builtin and matched:
+                # The ask named the team's rule too, so its use is counted (`agentx rule list`
+                # says what each rule did across the team).
+                team_rules.log_team_rule_use(matched["id"], outcome, harness, path=rules_path)
 
     from . import pulse
     notice = pulse.take_notice_if_due("hook")
@@ -905,6 +1010,88 @@ def _team_rule_row(rule):
     return {"id": rule["id"], "name": label + (why if len(why) <= 80 else why[:77] + "...")}
 
 
+def _session_model(project, event):
+    """The model this call ran on: the event's own `model` (Codex puts it on every event), else the
+    one Claude Code named at the session's start (`_hook_note.note_model`), else None."""
+    model = event.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()[:200]
+    try:
+        with open(os.path.join(_session_dir(project, event.get("session_id")), _hook_note.MODEL_FILE),
+                  encoding="utf-8") as fh:
+            return fh.read().strip()[:200] or None
+    except Exception:
+        return None
+
+
+def flush_results(project, session_id, folder=None):
+    """Write the result shapes the after-the-call note kept (`_hook_note.RESULTS_FILE`) onto their
+    calls' ledger rows, then drop the file. Taken by rename first, so a note appended meanwhile
+    starts a new file and is written next time, never lost or written twice. Never raises."""
+    folder = folder or _session_dir(project, session_id)
+    src = os.path.join(folder, _hook_note.RESULTS_FILE)
+    taken = src + ".%d.taking" % os.getpid()
+    try:
+        os.replace(src, taken)
+    except OSError:
+        return 0
+    shapes = {}
+    try:
+        with open(taken, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                    shape = entry["shape"]
+                    shapes[_hook_note.trace_for(entry.get("session") or session_id, entry["call"])] = {
+                        "ok": bool(shape.get("ok")), "size": int(shape.get("size") or 0),
+                        "fields": [str(f)[:40] for f in (shape.get("fields") or [])][:_hook_note.RESULT_FIELDS_MAX]}
+                except Exception:
+                    continue
+        from . import db
+        if not os.environ.get("AGENTX_LEDGER_PATH"):
+            db.DB_PATH = os.path.join(project, ".agentx.db")
+        written = db.record_result_shapes(shapes)
+    except Exception:
+        written = None
+    if written is None:
+        # Not committed (parallel tool calls hold the lock): the notes go back, after any that came
+        # meanwhile, for the next flush. A shape is written only onto a row with none, so a retry
+        # never writes one twice.
+        _put_back(taken, src)
+        return 0
+    try:
+        os.remove(taken)
+    except OSError:
+        pass
+    return written
+
+
+def _put_back(taken, src):
+    """The taken notes back where the next flush reads them, APPENDED: a note another tool call
+    writes meanwhile is never cut away (a read-then-rewrite would lose it), and order does not
+    matter, since a shape is keyed by its call and written once. Never raises."""
+    try:
+        with open(taken, encoding="utf-8") as fh:
+            kept = fh.read()
+        if kept and not kept.endswith("\n"):
+            kept += "\n"
+        # A line cut short (a note killed mid-write) would swallow the first one put back.
+        try:
+            with open(src, "rb") as fh:
+                fh.seek(0, 2)
+                if fh.tell() > 0:
+                    fh.seek(-1, 2)
+                    if fh.read(1) != b"\n":
+                        kept = "\n" + kept
+        except OSError:
+            pass
+        with open(src, "a", encoding="utf-8") as fh:
+            fh.write(kept)
+        os.remove(taken)
+    except OSError:
+        pass
+
+
 def _record(event, project, posture, tool_key, arguments, decision, challenge, record, team=None,
             agent_id=AGENT_ID, team_stopped=False):
     """The ledger row. Adds `rule_match` to `record` when an adopted rule matched. A call a team
@@ -914,8 +1101,8 @@ def _record(event, project, posture, tool_key, arguments, decision, challenge, r
     if not os.environ.get("AGENTX_LEDGER_PATH"):
         db.DB_PATH = os.path.join(project, ".agentx.db")
     db.init_db()
-    trace = "hook-%s-%s" % (str(event.get("session_id") or "session")[:36],
-                            str(event.get("tool_use_id") or uuid.uuid4().hex[:12]))
+    trace = _hook_note.trace_for(event.get("session_id"), event.get("tool_use_id") or uuid.uuid4().hex[:12])
+    model = _session_model(project, event)
     row_cap = decorators.row_cap_for_arguments(arguments)
     reversibility = decorators.reversibility_for_arguments(arguments)
     if decision is None and team is not None and team_stopped:
@@ -928,7 +1115,7 @@ def _record(event, project, posture, tool_key, arguments, decision, challenge, r
                          amount=amount, target_class=target_class, quantity=quantity,
                          dest_hosts=db._dest_hosts_value(tool_key, arguments), row_cap=row_cap,
                          reversibility=reversibility,
-                         dest_domains=db._dest_domains_value(arguments))
+                         dest_domains=db._dest_domains_value(arguments), model=model)
     elif decision is None:
         matched = uncompared = None
         try:
@@ -943,7 +1130,7 @@ def _record(event, project, posture, tool_key, arguments, decision, challenge, r
             pass
         db.record_call(trace, agent_id, tool_key, arguments, in_audit=posture == "audit",
                        matched_rule=matched, uncompared_rule=uncompared, row_cap=row_cap,
-                       reversibility=reversibility)
+                       reversibility=reversibility, model=model)
     else:
         # The call's shape (argument names, a magnitude bucket, a target class, the host),
         # never its values: the same reduction the passing row gets.
@@ -951,7 +1138,7 @@ def _record(event, project, posture, tool_key, arguments, decision, challenge, r
         shape = dict(arg_names=names, amount=amount, target_class=target_class,
                      quantity=quantity, dest_hosts=db._dest_hosts_value(tool_key, arguments),
                      dest_domains=db._dest_domains_value(arguments),
-                     row_cap=row_cap, reversibility=reversibility)
+                     row_cap=row_cap, reversibility=reversibility, model=model)
         if posture == "audit":
             db.log_intercept(trace, agent_id, tool_key, decision.get("policy_id"),
                              decision.get("policy_name"), db.WOULD_BLOCK_STATUS,
@@ -988,6 +1175,9 @@ def pre_tool_use(stdin=None, stdout=None, installed=None, harness="claude"):
             folder = _session_dir(project, event.get("session_id"))
             if os.path.isdir(folder) and _first_in_session(project, event, "prune"):
                 _prune_stale_sessions(project, keep=folder)
+            # The earlier calls' result shapes, onto their rows: after the answer is out, so the
+            # call never waits on it.
+            flush_results(project, event.get("session_id"), folder)
             _sync_team_rules(project)
             return 0
     except Exception:
@@ -1022,6 +1212,8 @@ def session_end(stdin=None):
         folder = _session_dir(project, event.get("session_id"))
     except Exception:
         return 0
+    # The last calls' result shapes, before the folder is cleared.
+    flush_results(project, event.get("session_id"), folder)
     try:
         if _is_agentx_source_tree(project):
             # Our own repository: the call files are dropped, never summed into a pulse.
@@ -1114,6 +1306,13 @@ def _remove(folder, paths):
         except OSError:
             pass
     _drop_leftovers(folder, "noted-")
+    # The session's model, and any result shape a call noted after the last flush: the session is
+    # over, so neither has a row still to come.
+    for name in (_hook_note.MODEL_FILE, _hook_note.RESULTS_FILE):
+        try:
+            os.remove(os.path.join(folder, name))
+        except OSError:
+            pass
     try:
         os.rmdir(folder)
     except OSError:
@@ -1142,6 +1341,15 @@ def _prune_stale_sessions(project, keep=None):
             try:
                 if (os.path.abspath(path) in keep or os.path.islink(path)
                         or not os.path.isdir(path) or os.path.getmtime(path) > cutoff):
+                    continue
+                was = os.path.getmtime(path)
+                flush_results(project, None, path)      # a session that never closed: its shapes first
+                if (os.path.exists(os.path.join(path, _hook_note.RESULTS_FILE))
+                        and was > cutoff - _STALE_SESSION_SECONDS):
+                    # Put back (the ledger was locked): kept for the next prune, at its old time so
+                    # it is tried again then, and dropped once twice as stale (a ledger that never
+                    # takes them, a damaged one, must not keep a folder for good).
+                    os.utime(path, (was, was))
                     continue
                 shutil.rmtree(path, ignore_errors=True)
             except OSError:
@@ -1251,10 +1459,11 @@ def unisolated_check(project=None):
 _NOTE_FILE = "agentx_sdk/_hook_note.py"
 
 
-def _note_command():
+def _note_command(sub=None):
     from . import _hook_note
     exe = sys.executable.replace("\\", "/")
-    return '"%s" -I "%s"' % (exe, os.path.abspath(_hook_note.__file__).replace("\\", "/"))
+    command = '"%s" -I "%s"' % (exe, os.path.abspath(_hook_note.__file__).replace("\\", "/"))
+    return command + (" " + sub if sub else "")
 
 
 def _is_agentx_source_tree(project):
@@ -1274,7 +1483,8 @@ def _is_ours(hook):
 
 
 # Every Claude Code event an AgentX entry is registered for.
-_HOOK_EVENTS = ("PreToolUse", "PostToolUse", "SessionEnd")
+_HOOK_EVENTS = ("PreToolUse", "PostToolUse", "SessionEnd", "PostToolUseFailure", "SessionStart",
+                "UserPromptSubmit", "Stop")
 
 
 def _drop_ours(hooks):
@@ -1513,6 +1723,17 @@ def _wanted_hooks(posture=None):
                         "hooks": [{"type": "command", "command": _note_command()}]},
         "SessionEnd": {"hooks": [{"type": "command", "command": _hook_command("session-end"),
                                   "timeout": SESSION_END_TIMEOUT_SECONDS}]},
+        # What each call returned (its shape), the model the session runs on, and, only with
+        # AGENTX_KEEP_ARG_VALUES=1, what the person asked and what the agent answered. All four
+        # run the after-the-call note's plain file, so the package never loads on a prompt.
+        # Not PostModelSwitch: an older Claude Code shows a dialog at start for an event it does
+        # not know, and that event's first version is not known; the model is read again at each
+        # SessionStart (start, resume, /clear, compact).
+        "PostToolUseFailure": {"matcher": HOOK_MATCHER,
+                               "hooks": [{"type": "command", "command": _note_command("post-tool-failure")}]},
+        "SessionStart": {"hooks": [{"type": "command", "command": _note_command("session-start")}]},
+        "UserPromptSubmit": {"hooks": [{"type": "command", "command": _note_command("prompt")}]},
+        "Stop": {"hooks": [{"type": "command", "command": _note_command("stop")}]},
     }
 
 
@@ -1524,7 +1745,7 @@ def _source_tree_refusal(project, ours, out):
     if _is_agentx_source_tree(project) and not ours:
         out.write("Not installed: this is AgentX's own repository, and calls made here must "
                   "never be counted as a user's. To use it here anyway, as AgentX's own "
-                  "development (its own agent id, no usage count): agentx hook install "
+                  "development (its own agent id, no usage signal): agentx hook install "
                   "--internal\n")
         return 1
     if ours and not _is_agentx_source_tree(project):
