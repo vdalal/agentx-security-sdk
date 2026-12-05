@@ -10,6 +10,10 @@ from . import core
 from .adapters import InputError
 from ..runs import WITHHELD
 
+# How an argument of a call recorded without its values is shown: by name, its value not kept. One
+# word, so the report's wrapping never splits it across two lines.
+NOT_KEPT = "[unrecorded]"
+
 KEEP_VALUES_HINT = ("Set AGENTX_KEEP_ARG_VALUES=1 where the agent runs, run it again, then run this "
                     "command again.")
 
@@ -51,6 +55,11 @@ def read(file_path):
                          "agentx_sdk.task() at the start of each task (and agentx_sdk.reply() at the end), "
                          "with AGENTX_KEEP_ARG_VALUES=1 set." % file_path)
     entries = runs_module.read(file_path)
+    # The secret the agent hashed its records' ids with (`record_link`), beside the ledger this
+    # run file sits beside. Never made here: with none, no link can be read.
+    from .._hook_note import link_key
+    ledger = file_path[:-len(runs_module._SUFFIX)] if file_path.endswith(runs_module._SUFFIX) else None
+    key = link_key(ledger, create=False) if ledger else None
     utc = core.parse_offset("UTC")
     tasks, order = {}, []
     groups = {}             # run id -> {"task", "time", "calls", "reply", "no_values"}
@@ -90,16 +99,29 @@ def read(file_path):
             g["clock_assumed"] = core.clock_assumed(e.get("time"), False)
         elif kind == "call" and e.get("tool"):
             g = group(e)
+            link = e.get("link") if isinstance(e.get("link"), str) and e.get("link") else None
             if not isinstance(e.get("args"), dict):
-                g["no_values"] += 1
-                continue
+                if not (link and key):
+                    g["no_values"] += 1
+                    continue
+                # No values, but the record the tool returned, by its keyed hash: the call is
+                # placed on its record exactly, and with nothing to compare it is listed as unsure.
+                g["by_link_only"] = g.get("by_link_only", 0) + 1
+            args = e["args"] if isinstance(e.get("args"), dict) else {}
             # A withheld or cut value is left out, so it is never compared: the call is matched by
             # what was kept, or, with nothing to match by, listed as unsure.
-            kept = {k: v for k, v in e["args"].items() if _known(v)}
-            g["unknown_values"] = g.get("unknown_values", 0) + len(e["args"]) - len(kept)
+            kept = {k: v for k, v in args.items() if _known(v)}
+            g["unknown_values"] = g.get("unknown_values", 0) + len(args) - len(kept)
             call = core.Call(e["tool"], kept, core.parse_time(e.get("time"), utc))
+            call.link, call.link_key = (link, key) if link and key else (None, None)
             call.clock_assumed = core.clock_assumed(e.get("time"), False)   # the SDK writes UTC; a hand-made line may not
-            call.unknown_args = {str(k): v for k, v in e["args"].items() if not _known(v)}
+            call.unknown_args = {str(k): v for k, v in args.items() if not _known(v)}
+            # Recorded without its values: its arguments are shown by name as not kept, so the
+            # report never reads as a call made with none, and never says nothing in them matched.
+            call.values_not_kept = not isinstance(e.get("args"), dict)
+            if call.values_not_kept:
+                names = e.get("arg_names") if isinstance(e.get("arg_names"), list) else []
+                call.unknown_args = {str(n): NOT_KEPT for n in names}
             call.read_back = e.get("read_back")
             call.raised = _raised_text(e.get("raised"))
             call.effect = e.get("effect") if e.get("effect") in runs_module.EFFECTS else None
@@ -164,6 +186,15 @@ def read(file_path):
                      "nothing else to name its record it is listed as unsure."
                      % (unknown, "value was" if unknown == 1 else "values were",
                         "it was" if unknown == 1 else "they were"))
+    by_link = sum(groups[run.id].get("by_link_only", 0) for run in runs if run.id in groups)
+    if by_link:
+        # The setting is named once: the note on left-out tasks, when there is one, already says it.
+        notes.append(("%d %s recorded without argument values, so what %s changed cannot be compared: "
+                      "%s looked for in the records by the record id %s tool returned, and listed "
+                      "as unsure.%s")
+                     % (by_link, "call was" if by_link == 1 else "calls were",
+                        "it" if by_link == 1 else "they", "it is" if by_link == 1 else "each is",
+                        "its", "" if dropped_tasks else " " + KEEP_VALUES_HINT))
     if headless:
         notes.append("%d %s left out: %s start (the task() line) is not in the file, so %s calls cannot "
                      "be checked against what was asked."

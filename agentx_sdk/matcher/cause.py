@@ -88,6 +88,12 @@ def _of(item, account, own):
     key = item.list_key
     if key == core.LIST_CLAIM_NO_RECORD and item.call is None and item.run is not None:
         return (AGENT, "no_change_call")    # the run made no call that changes anything
+    if key in (core.LIST_CLAIM_NO_RECORD, core.LIST_DIFFERS_FROM_CALL) and \
+            getattr(item.call, "values_not_kept", False):
+        # A call recorded without its values: nothing says the agent failed or what the record
+        # shows against it, only that it could not be checked (a person's change near it says no
+        # more). Placed by its record id or not, said apart for a reader filtering on `why`.
+        return (UNKNOWN, "values_not_kept" if item.call.entity is None else "values_not_kept_placed")
     if key in _BY_LIST:
         return _BY_LIST[key]
     if key == core.LIST_DIFFERS_FROM_CALL:

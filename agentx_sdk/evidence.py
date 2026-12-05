@@ -684,6 +684,20 @@ def coverage_line(doc):
             % (agents, "" if agents == 1 else "s", tools, "" if tools == 1 else "s"))
 
 
+def _turns(db_path):
+    """The `turns` list, oldest first: identifiers and counts, and which parts each turn's record
+    holds and which it does not, and why (`turns.py`). Never raises."""
+    from . import turns as turns_module
+    try:
+        found, _loose = turns_module.read(db_path)
+    except Exception:
+        return []
+    return [{"agent": t["agent"], "door": t["door"], "session": t["session"], "turn": t["turn"],
+             "first": _iso(t["first"]), "last": _iso(t["last"]), "calls": t["calls"],
+             "tools": t.get("tools") or [], "results": t["results"], "errors": t["errors"], "has": t["has"],
+             "missing": t["missing"]} for t in found]
+
+
 def build(db_path=None):
     from . import db
     from . import rules as rules_mod
@@ -753,6 +767,10 @@ def build(db_path=None):
                          "first": datetime.fromtimestamp(m["first"], timezone.utc).isoformat(),
                          "last": datetime.fromtimestamp(m["last"], timezone.utc).isoformat(),
                          "calls": m["calls"]} for m in db.models_seen(db_path)],
+        # Each turn (one request, the calls made for it): which of its parts the record holds and
+        # which it does not, and why, as `agentx audit` says them. Identifiers and counts only: the
+        # request and the reply stay in the local run file. [] when no call belongs to a turn.
+        "turns": _turns(db_path),
         # Who was told, and when: each `agentx digest` sent from this folder, newest first, with
         # the host it went to (never the rest of the URL, which is its secret).
         "digests_sent": [{"at": _iso(d["at"]), "record": d["record"], "to": d["to"],

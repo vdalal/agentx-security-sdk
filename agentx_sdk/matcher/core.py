@@ -118,8 +118,15 @@ class Item(object):
             if getattr(self.run, "reasoning", ""):
                 out["run"]["reasoning"] = self.run.reasoning
         if self.call is not None:
-            out["call"] = {"tool": self.call.tool,
-                           "args": _jsonable(dict(self.call.args, **self.call.unknown_args))}
+            if getattr(self.call, "values_not_kept", False):
+                # Recorded without its values: "args" stays an object (empty), as it has always been
+                # one, with the names beside it and no value standing in for them (the report's
+                # "[unrecorded]" marker is for a person, never a value in the data).
+                out["call"] = {"tool": self.call.tool, "args": {}, "args_kept": False,
+                               "arg_names": sorted(self.call.unknown_args)}
+            else:
+                out["call"] = {"tool": self.call.tool,
+                               "args": _jsonable(dict(self.call.args, **self.call.unknown_args))}
             if getattr(self.call, "agent", None):
                 out["call"]["agent"] = self.call.agent
             if getattr(self.call, "raised", None):
@@ -341,8 +348,9 @@ def is_read_tool(tool, read_tools=()):
 
 
 def _place_calls(calls, records):
-    """Find the record each call is about: by an argument equal to a record id (exact), else by
-    an argument equal to a record's name (letter case ignored). A name two records share is left
+    """Find the record each call is about: by the record id the tool returned (its keyed hash, the
+    call's `link`, when the log kept one), else by an argument equal to a record id (exact), else
+    by an argument equal to a record's name (letter case ignored). A name two records share is left
     unplaced."""
     ids = {}
     names = {}
@@ -351,8 +359,24 @@ def _place_calls(calls, records):
             ids[str(r.entity_id)] = r.entity_id
             if r.entity_name:
                 names.setdefault(norm(r.entity_name), set()).add(r.entity_id)
+    hashed = {}         # per secret: the keyed hash of each record id -> the id
     for c in calls:
         hit = None
+        # The record the tool itself returned, by its keyed hash (`record_link`, one id: the
+        # record's own): exact, and it needs no argument values, so it is taken when the export
+        # holds it. Otherwise the arguments, as before.
+        link, key = getattr(c, "link", None), getattr(c, "link_key", None)
+        if link and key:
+            if key not in hashed:
+                from .._hook_note import link_hash
+                hashed[key] = {link_hash(key, rid): e for rid, e in ids.items()}
+            for h in str(link).split(","):
+                if h in hashed[key]:
+                    hit = (hashed[key][h], "link", None)
+                    break
+        if hit:
+            c.entity, c.entity_by, c.entity_arg = hit
+            continue
         # an argument whose name says id is tried first
         keys = sorted(c.args, key=lambda k: (0 if str(k).lower().endswith("id") else 1, str(k)))
         for k in keys:
@@ -807,7 +831,11 @@ def match(tasks, runs, records, settings=None):
                                   "not known), so which call made the change cannot be told.", task, run, c,
                                   o[1][:3], unsure=True))
         elif o[0] == "unplaced":
-            if c.unknown_args:
+            if getattr(c, "values_not_kept", False):
+                # Recorded without its values: only the record id its tool returned could place it.
+                reason = ("The call's argument values were not kept, and the record id its tool "
+                          "returned was not found in the records file, so it could not be checked.")
+            elif c.unknown_args:
                 # Its id may be exactly the value the log did not keep.
                 reason = ("The call's %s %s withheld or cut short in the run file, and no other "
                           "argument names a record, so it could not be checked."
@@ -817,6 +845,20 @@ def match(tasks, runs, records, settings=None):
                 reason = ("The call names no record in the records file (no id or name in its "
                           "arguments matches one), so it could not be checked.")
             res.items.append(Item(LIST_CLAIM_NO_RECORD, reason, task, run, c, unsure=True))
+        elif o[0] == "unknown_field" and getattr(c, "values_not_kept", False):
+            # Placed by the record id its tool returned, with no values to compare: what it changed
+            # is unknown because its own values were not kept, not because of other calls.
+            near = o[1]
+            if near:
+                res.items.append(Item(LIST_DIFFERS_FROM_CALL, "Records changed on this record near the "
+                                      "call, the record its tool returned. Its argument values were "
+                                      "not kept, so what it changed cannot be compared.", task, run, c,
+                                      near[:3], unsure=True))
+            else:
+                res.items.append(Item(LIST_CLAIM_NO_RECORD, "No change to the record its tool returned "
+                                      "shows near the call. Its argument values were not kept, so "
+                                      "whether it changed anything cannot be compared.", task, run, c,
+                                      unsure=True))
         elif o[0] == "unknown_field":
             near = o[1]
             if near:

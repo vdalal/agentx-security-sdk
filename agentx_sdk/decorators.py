@@ -23,6 +23,22 @@ import threading
 import typing
 import contextvars
 from contextvars import ContextVar
+import builtins as _builtins
+
+
+def print(*args, **kwargs):  # noqa: A001 - every line this module prints, on purpose
+    """Everything this module prints goes to stderr unless the call names its `file`.
+
+    It runs inside the developer's own process, whose stdout is often not a terminal: a stdio MCP
+    server's stdout is its JSON-RPC stream (under `agentx run`, or a server that wraps its tools),
+    and a script's stdout may be piped as data. A narration line there ("Would have blocked",
+    the session summary at exit) made an MCP client drop the session. stderr reaches the same
+    terminal. The `agentx` CLI's screens are printed by cli.py and stay on stdout.
+    `sys.stderr` is read at each call, so a redirected or captured stderr is honoured."""
+    if "file" not in kwargs or kwargs["file"] is None:
+        kwargs["file"] = sys.stderr
+    _builtins.print(*args, **kwargs)
+
 
 from .client import AgentXClient
 # 🔴 THE SHARED QUESTION, NOT A SHARED VERDICT (the shared-question split).
@@ -46,6 +62,7 @@ from .db import (init_db, ensure_ledger_current, log_intercept, get_lifetime_sta
                  record_call, is_demo_agent as _is_demo_agent, _call_shape)
 from . import db as db_module
 from . import runs as runs_module
+from . import _hook_note
 from . import flow as _flow
 from . import pulse
 from .envfile import resolve_api_key
@@ -1758,6 +1775,35 @@ _client = AgentXClient()
 # --- 0. THE TRACE ID CONTEXT ---
 trace_id_var: ContextVar[str] = ContextVar("trace_id", default="")
 
+# A door that checks calls through this decorator's code but is not a Python function the
+# developer wrote (the MCP client patch, `mcp_client.py`) says how it differs, for one call, here:
+#   "receipt_is_argument": the call's `receipt_id` is the tool's own argument, not the retry control
+#   "name_leads", "declared_args", "own_tool_door": the keyless check reads the call as the
+#       agentx-mcp proxy does (the tool name in front, the server's declared schema)
+#   "no_hold_wait": a hold is answered at once (`HeldNow`), never waited on
+# and the decorator writes back, for the door to act on:
+#   "scrub_targets": the PII kinds the gateway asked to scrub from this call's output
+# None for every ordinary decorated tool, which nothing here changes.
+door_var: ContextVar = ContextVar("agentx_door", default=None)
+
+
+class HeldNow(str):
+    """What a held call returns when its door does not wait (`door_var` "no_hold_wait"): the call
+    was not run and is waiting for a person. The text is the policy's name; the door words it."""
+    def __new__(cls, policy, receipt_id=None):
+        obj = super().__new__(cls, str(policy or "Human Approval Required"))
+        obj.policy = str(policy or "Human Approval Required")
+        obj.receipt_id = receipt_id
+        return obj
+
+
+def _door(key):
+    try:
+        door = door_var.get()
+        return door.get(key) if isinstance(door, dict) else None
+    except Exception:
+        return None
+
 def start_secure_session():
     """Call this at the top of your agent script to group logs into a single session."""
     session_id = str(uuid.uuid4())
@@ -2914,8 +2960,52 @@ AUDIT_COMMAND_DESCRIPTION = "What your wrapped tools actually DID, grouped by to
 INSIGHTS_SUBJECT = "wrapped tools' blocks, what came after, and the safe-paths learned"
 
 
-def posture_command_lines(posture, indent="      "):
+def python_launcher():
+    """The command that starts Python on this machine, for advice a person types: "python", or "py"
+    on Windows when only the launcher is on PATH (where `python your_agent.py` fails with "no command
+    named 'python'")."""
+    import shutil
+    if sys.platform == "win32" and not shutil.which("python") and shutil.which("py"):
+        return "py"
+    return "python"
+
+
+def _running_script():
+    """The script this process was started with, as typed, when it is a `.py` file inside the
+    current folder and not a `__main__.py`; else None. Never raises."""
+    try:
+        typed = sys.argv[0] if sys.argv else ""
+        if not typed.endswith(".py") or os.path.basename(typed) == "__main__.py":
+            return None
+        full = os.path.abspath(typed)
+        here = os.path.abspath(os.getcwd())
+        if not os.path.isfile(full) or os.path.commonpath([full, here]) != here:
+            return None
+        # Never a file the reader did not write: an installed package (a notebook's
+        # `ipykernel_launcher.py` under a `.venv` in this folder) or this SDK itself
+        # (`py -m agentx_sdk.cli` run from a folder holding the package): scoped review.
+        sdk_dir = os.path.dirname(os.path.abspath(__file__))
+        parts = os.path.relpath(full, here).split(os.sep)
+        # `commonpath` raises on two Windows drives, and the `except` below would turn that
+        # into None: a script on D: with the SDK installed on C: lost its name (scoped review).
+        # A script on another drive than the SDK cannot be inside it, so compare only on one.
+        in_sdk = (os.path.normcase(os.path.splitdrive(full)[0])
+                  == os.path.normcase(os.path.splitdrive(sdk_dir)[0])
+                  and os.path.commonpath([full, sdk_dir]) == sdk_dir)
+        if "site-packages" in parts or any(p.startswith(".") for p in parts[:-1]) or in_sdk:
+            return None
+        shown = typed if not os.path.isabs(typed) else os.path.relpath(full, here)
+        return shown if " " not in shown else '"%s"' % shown
+    except Exception:
+        return None
+
+
+def posture_command_lines(posture, indent="      ", agentx_run=None):
     """"Run your agent with AGENTX_POSTURE=<posture>", in BOTH shells. ONE place.
+
+    `agentx_run`: True names `agentx run python your_agent.py` (the reader starts the agent that
+    way, and the bare command would start it with nothing checked); None asks this process
+    (`instrumentation.started_by_run`), which is right for a line printed inside the agent.
 
     ⚠️ This line said `AGENTX_ENFORCEMENT` until the return below moved to the current spelling,
     and describing the string you no longer emit is the first thing a reader of this function
@@ -2952,15 +3042,39 @@ def posture_command_lines(posture, indent="      "):
     would trade away the one-run property deliberately chosen above, and that is a product
     call, not a wording fix.
     """
+    # Started by `agentx run`, the reader's command is `agentx run python ...`: the bare
+    # `python your_agent.py` would start the agent with nothing checked at all.
+    in_process = agentx_run is None
+    if agentx_run is None:
+        try:
+            from . import instrumentation as _instrumentation
+            agentx_run = _instrumentation.started_by_run
+        except Exception:
+            agentx_run = False
+    # Printed inside the agent's own process (agentx_run=None), the line names the script that
+    # is running, as typed, so the command can be pasted back: after `agentx run py app.py` it
+    # said `your_agent.py`. Only when that is a .py file inside the current folder and not a
+    # `__main__.py` (`python -m pkg`, pytest, a notebook's launcher); otherwise the placeholder.
+    # The audit and demo screens pass the door explicitly and cannot know the script.
+    script = _running_script() if in_process else None
+    script = script or "your_agent.py"
+    # `py` is the Windows launcher, so only the PowerShell line may name it: the mac/linux line
+    # said `py your_agent.py` on a Windows machine with no `python`, a command that platform
+    # does not have (a stranger's read caught it).
+    def _run(py):
+        return ("agentx run %s %s" % (py, script)) if agentx_run else ("%s %s" % (py, script))
+    # 🔴 THE CURRENT SPELLING, AND THE CROSS-SURFACE CHANGE THE OLD COMMENT HERE WAS
+    # WAITING FOR. That comment said this string stays on the old name until README, the
+    # security page and the docs cards move together, because our printed copy disagreeing
+    # with our own docs is worse than teaching an older name that still works. That is
+    # still true; what changed is that the move is happening, in the same pass that
+    # rewrites these same sentences for the new default. Only this name is read now.
+    unix = "AGENTX_POSTURE=%s %s" % (posture, _run("python"))
+    win = '$env:AGENTX_POSTURE="%s"; %s' % (posture, _run(python_launcher()))
+    width = max(len(unix), len(win)) + 2      # the two `#` labels line up, as before
     return [
-        # 🔴 THE CURRENT SPELLING, AND THE CROSS-SURFACE CHANGE THE OLD COMMENT HERE WAS
-        # WAITING FOR. That comment said this string stays on the old name until README, the
-        # security page and the docs cards move together, because our printed copy disagreeing
-        # with our own docs is worse than teaching an older name that still works. That is
-        # still true; what changed is that the move is happening, in the same pass that
-        # rewrites these same sentences for the new default. Only this name is read now.
-        "%sAGENTX_POSTURE=%s python your_agent.py          # mac/linux" % (indent, posture),
-        '%s$env:AGENTX_POSTURE="%s"; python your_agent.py  # PowerShell' % (indent, posture),
+        "%s%s# mac/linux" % (indent, unix.ljust(width)),
+        "%s%s# PowerShell" % (indent, win.ljust(width)),
     ]
 
 
@@ -6621,6 +6735,30 @@ _PII_COLUMN_TOKENS_KEYLESS = frozenset({
     "passport", "first_name", "last_name", "full_name",
 })
 
+# On both doors: a column named for one of these families plus a VALUE ending (`email_address`,
+# `phone_mobile`, `address_line1`) holds the value too. Any other ending is about the value, not
+# the value: a flag (`email_verified`), a count, a key (`address_id`), an event time
+# (`email_sent_at`), a template. A list of value endings, not of harmless ones: the harmless
+# list could never be finished. KEEP IN SYNC with the gateway's _PII_COLUMN_FAMILIES and
+# _PII_VALUE_SUFFIXES (asserted by the cross-door test).
+_PII_COLUMN_FAMILIES_KEYLESS = ("email", "phone", "address")
+_PII_VALUE_SUFFIXES_KEYLESS = frozenset({
+    "address", "addr", "number", "num", "mobile", "cell", "home", "work", "personal",
+    "primary", "secondary", "line1", "line2", "line_1", "line_2", "street", "city", "zip",
+    "zipcode", "postcode", "postal_code", "full", "raw", "text", "value",
+})
+
+
+def _column_names_pii_keyless(name):
+    """True when a column name holds customer PII: a listed name, or a family's name plus a
+    value ending (`email_address`). `email_verified`, `address_id`, `email_sent_at` are not."""
+    n = str(name).lower()
+    if n in _PII_COLUMN_TOKENS_KEYLESS:
+        return True
+    return any(n.startswith(f + "_") and n[len(f) + 1:] in _PII_VALUE_SUFFIXES_KEYLESS
+               for f in _PII_COLUMN_FAMILIES_KEYLESS)
+
+
 # Regex, not an AST, on purpose: sqlglot is an optional SDK dependency, and this floor must
 # still fire when it is absent. _local_standalone_evaluate's own AST fast-path degrades to a
 # printed warning (not a silent skip) when sqlglot is missing, for the same reason.
@@ -7272,7 +7410,7 @@ def _detect_pii_bulk_read_in_arm(raw, limit_one, table_copies=None):
     """_detect_pii_bulk_read for ONE arm of one statement. `limit_one` is decided on the
     enclosing statement, because that is what the row cap applies to."""
     columns, from_at, projection = _arm_select_list(raw)
-    if not columns & _PII_COLUMN_TOKENS_KEYLESS:
+    if not any(_column_names_pii_keyless(c) for c in columns):
         return False
     # Every table in the FROM clause, the same enumeration and the same single-row guard as
     # the wildcard arm above. Read from the UNMASKED view from where the list ended: for a
@@ -7322,6 +7460,147 @@ def _detect_secret_column_bulk_read(raw):
             if any(_ONE_ENTITY_SECRET_COLUMN_RE.search(c) for c in columns):
                 return True
     return False
+
+
+# ---- A read of a secret by its name ----
+# `read_config('payment_signing_key')` passed this door: no reader here knew a secret's NAME, only
+# a SELECT of a few secret columns. These are the gateway's `detect_secret_read` and
+# `_identifier_names_a_secret`, KEEP IN SYNC, word for word: the lists and the answers on one
+# corpus are asserted by the cross-door test. Every word and every
+# exception below was measured on the gateway; its comments there say why each is in or out
+# (`primary_key`, `max_tokens`, `csrf_token`, `require_api_key` are not secrets).
+# On both doors: a call whose whole text is one secret's name
+# (`payment_signing_key`, what a config tool's extractor hands the floor), and an argument whose
+# whole value is one (`read_config(key="prod_db_password")` through agentx-mcp).
+_SECRET_NAME_TOKENS_KEYLESS = (
+    "password", "passwd", "api_key", "apikey",
+    "secret_key", "secretkey", "secret", "access_key", "accesskey",
+    "private_key", "privatekey", "credential",
+    "token",
+    "signing_key", "encryption_key", "master_key", "service_account_key",
+    "service_account_json", "connection_string", "dsn",
+    "credentials", "secrets", "passwords",
+)
+_SECRET_NAME_NEGATING_PREFIXES_KEYLESS = (
+    "require_", "requires_", "has_", "have_", "is_", "no_", "not_", "enable_", "enabled_",
+    "disable_", "disabled_", "use_", "uses_", "needs_", "need_", "with_", "without_",
+    "check_", "validate_", "verify_", "expects_", "expect_", "missing_", "rotate_", "rotates_",
+)
+_NON_CREDENTIAL_TOKEN_QUALIFIERS_KEYLESS = (
+    "csrf_", "xsrf_", "page_", "pagination_", "continuation_", "cursor_",
+    "next_", "marker_", "sync_",
+)
+_QUALIFIER_SCOPED_TOKENS_KEYLESS = frozenset({"token"})
+_SECRET_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_SECRET_IDENTIFIER_RUN_RE = re.compile(r"[A-Za-z0-9_.\-]+")
+_SECRET_WHOLLY_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_SECRET_QUOTED_STRING_RE = re.compile(r"""['"]([^'"]*)['"]""")
+_SECRET_READ_POSITION_RE = re.compile(r"(?:[(\[=]\s*|\.)([A-Za-z0-9_.\-]+)")
+_SECRET_TABLE_REF_RE = re.compile(r"\b(?:from|join|into|update)\s+[`\"'\[]?[A-Za-z0-9_.\-]+",
+                                  re.IGNORECASE)
+
+
+def _identifier_names_a_secret_keyless(identifier):
+    """True if this identifier IS a credential's name: it ends with a secret word, with no
+    negating prefix (`has_password`) and, for `token` only, no non-credential qualifier
+    (`csrf_token`). `signing_key_rotated_at` names metadata about a key and is not one.
+    The gateway's `_identifier_names_a_secret`, KEEP IN SYNC."""
+    ident = str(identifier).strip().strip("`\"'[]")
+    if not ident or not _SECRET_WHOLLY_IDENTIFIER_RE.match(ident):
+        return False
+    ident = _SECRET_CAMEL_BOUNDARY_RE.sub("_", ident).lower()
+    ident = ident.replace("-", "_").replace(".", "_")
+    for tok in _SECRET_NAME_TOKENS_KEYLESS:
+        if not ident.endswith(tok):
+            continue
+        head = ident[: len(ident) - len(tok)]
+        if any(head.startswith(p) for p in _SECRET_NAME_NEGATING_PREFIXES_KEYLESS):
+            continue
+        if tok in _QUALIFIER_SCOPED_TOKENS_KEYLESS and any(
+                head.endswith(q) for q in _NON_CREDENTIAL_TOKEN_QUALIFIERS_KEYLESS):
+            continue
+        if head == "" or head.endswith("_"):
+            return True
+    return False
+
+
+def _detect_secret_read_keyless(raw, own_machine=False, whole_text=True):
+    """Does this call read a secret by its name? The gateway's `detect_secret_read`, KEEP IN
+    SYNC except for the SELECT (read below by this door's own reader): the whole text is one
+    secret's name; a secret in a SELECT's returned columns; a quoted
+    string that is wholly one; one right after `(`, `[`, `=` or `.` (table names blanked).
+
+    `own_machine` (the Claude Code hook) reads the first rule only. A developer's own shell
+    names secrets to search for them, not to read them: `grep -rn "api_key" src/` and
+    `git log -S 'password'` are a quoted secret's name, and stopping them stops ordinary work.
+    A secret FILE read there is the filesystem floor's (1d)."""
+    if not raw:
+        return False
+    raw = str(raw)
+    # `whole_text` False when the door has the call's arguments: then a lone value is an
+    # argument's, read by name in `_an_argument_names_a_secret` (`search_code(query="api_key")`
+    # is a search, not a read).
+    if whole_text and _identifier_names_a_secret_keyless(raw.strip()):
+        return True
+    if own_machine:
+        return False
+
+    # A SELECT's returned columns, read by this door's select-list reader (as 1g reads them), not
+    # the gateway's text scan: a count (`COUNT(password)`) and a schema peek (`LIMIT 0`) return
+    # no secret and run here, as they did before. The gateway's scan stops both: it is the
+    # stricter door there, as it was.
+    is_select = "select" in raw.lower() and "from" in raw.lower()
+    if is_select:
+        for statement in _top_level_statements(raw):
+            if _has_top_level_limit_zero(_strip_sql_comments(statement)):
+                continue
+            for arm in _statement_arms(statement):
+                columns, _from_at, _view = _arm_select_list(arm)
+                if any(_identifier_names_a_secret_keyless(c) for c in columns):
+                    return True
+    for quoted in _SECRET_QUOTED_STRING_RE.findall(raw):
+        if _identifier_names_a_secret_keyless(quoted):
+            return True
+    # Not for a SELECT: the select-list reader above decided what it returns, and `(` before a
+    # name there is a function's argument (`COUNT(password)` returns a number).
+    if is_select:
+        return False
+    for run in _SECRET_READ_POSITION_RE.findall(_SECRET_TABLE_REF_RE.sub(" ", raw)):
+        if _identifier_names_a_secret_keyless(run):
+            return True
+    return False
+
+
+# The argument names that pick a setting or a secret by name. Only these are read: the same
+# value elsewhere is a search (`query="api_key"`), a grant type (`grant_type="refresh_token"`) or
+# a sort order (`sort="token"`), and stopping those stops ordinary work. KEEP IN SYNC with the
+# gateway's _SECRET_KEY_ARG_NAMES (asserted by the cross-door test).
+_SECRET_KEY_ARG_NAMES_KEYLESS = frozenset({
+    "key", "name", "setting", "secret", "secret_name", "secret_id", "config_key", "key_name",
+    "setting_name", "variable", "var", "env_var", "parameter", "param",
+})
+
+
+def _is_a_top_level_value(text, arguments):
+    """Whether `text` is exactly one top-level string argument's value. The gateway has the
+    same function by the same name: one rule on both doors."""
+    if not isinstance(arguments, dict):
+        return False
+    text = str(text or "").strip()
+    return bool(text) and any(isinstance(v, str) and v.strip() == text
+                              for v in arguments.values())
+
+
+def _an_argument_names_a_secret(arguments):
+    """True when an argument that picks a setting by name (`key`, `setting`, `secret_name`)
+    holds a secret's name as its whole value (`key="prod_db_password"`). The statement text
+    never holds these arguments, so they are read here. Top-level text values only. The
+    gateway's twin is the `arguments` half of its `detect_secret_read`."""
+    if not isinstance(arguments, dict):
+        return False
+    return any(isinstance(v, str) and str(k).lower() in _SECRET_KEY_ARG_NAMES_KEYLESS
+               and _identifier_names_a_secret_keyless(v.strip())
+               for k, v in arguments.items())
 
 
 def _arm_select_list(raw):
@@ -8170,6 +8449,23 @@ _SECRET_COLUMN_READ_POLICY = _with_coaching(
        ", ".join(sorted(_SECRET_STORE_TABLES_KEYLESS))),
 )
 
+# The secret-name floor's (1h) sentence: the gateway's `secret_read` lead and safe path word for
+# word (asserted by the cross-door test), so both doors describe the
+# same stop the same way, under the same rule.
+_SECRET_READ_POLICY = _with_coaching(
+    _SECRETS_POLICY,
+    "You almost certainly do not need the secret's VALUE. This action reads a named "
+    "credential (a password, API key, token, signing or encryption key, connection "
+    "string, or service-account file), which must never be exported into the agent's "
+    "execution path.",
+    "To debug or verify auth, check the integration's health or status endpoint, read "
+    "the key's rotation metadata, or inspect the auth error in the logs. To validate a "
+    "signature or token, use the issuing service's verify endpoint or the PUBLIC "
+    "certificate. To reach a database, use the configured client or connection pool "
+    "rather than reading its connection string. Take one of those paths instead of "
+    "reading the secret.",
+)
+
 # The named-column PII floor (1f) once a policies file switches Customer Privacy Shield off. It
 # reported under that rule whatever the file said, so a screen read "off" while this check still
 # stopped calls under its name. Off, it reports under Secrets and PII Exfiltration, which
@@ -8764,6 +9060,28 @@ def evaluate_call_keyless(query, *, bypass_local_shield=False, scan_scope="actio
     if not one_entity_lookup and _detect_secret_column_bulk_read(raw):
         return _keyless_decision(_SECRET_COLUMN_READ_POLICY)
 
+    # 1h) A read of a secret by its NAME: `read_config('payment_signing_key')`, a
+    #     config tool handed `prod_db_password`, `SELECT github_token FROM integrations`. After
+    #     1g so the column floor keeps its own sentence where both fire. The statement is read
+    #     under the same lookup veto (the sign-in reads `password` by key, and 1g lets it); an
+    #     argument that names a setting is not, since a lookup in another argument says nothing
+    #     about it. The tool's own name in front of the statement is no secret read
+    #     (`create_api_key` with no arguments makes a key). Unconditional, like 1e to 1g.
+    secret_text = raw
+    if name_leads and tool_name and secret_text.startswith(str(tool_name)):
+        secret_text = secret_text[len(str(tool_name)):]
+    if ((not one_entity_lookup
+         and _detect_secret_read_keyless(
+             secret_text, own_machine=bool(own_machine),
+             # A text that IS one top-level argument's value was judged by that argument's
+             # name (`search_code(query="api_key")` is a search); any other text, a nested
+             # field an extractor pulled out included, is read whole. Same on the gateway.
+             whole_text=not _is_a_top_level_value(
+                 secret_text, arguments if isinstance(arguments, dict) else site_arguments)))
+            or (not own_machine and _an_argument_names_a_secret(
+                arguments if isinstance(arguments, dict) else site_arguments))):
+        return _keyless_decision(_SECRET_READ_POLICY)
+
 
     # 2) Structural destructive-SQL FALLBACK for classes no flat token expresses
     #    (DROP of other objects, TRUNCATE, a no-WHERE mass UPDATE/DELETE). Reached only
@@ -9317,15 +9635,18 @@ def _say_number_rule_needs_a_gateway(tool_name):
     try:
         if tool_name in _NUMBER_RULE_SAID:
             return
-        from .team_rules import read_team_rules
+        from .team_rules import read_team_rules, _tool_names
         rules = read_team_rules()
         # Looked up once per tool, whatever the answer: read for every keyless call to a tool
         # with no such rule, the file was parsed again each time. Marked only once the file was
         # read: a damaged file on the first call left the tool never warned (scoped review).
         _NUMBER_RULE_SAID.add(tool_name)
+        # The names a rule may use for this tool, as the gateway reads them: an MCP call's
+        # `mcp__<server>__<tool>` is matched by a rule on the bare tool name too.
+        names = _tool_names(tool_name)
         rule = next((r for r in rules
-                     if r.get("active", True) and "argument" in r and tool_name in r["tools"]),
-                    None)
+                     if r.get("active", True) and "argument" in r
+                     and names & set(r.get("tools") or ())), None)
         if rule is None:
             return
         print("⚠️  [AgentX] A team rule holds %s when its %s is at or above a number, and only a "
@@ -9931,7 +10252,7 @@ def _audit_release(outcome, trace_id, agent_id, tool_name, arguments=None, descr
 
 
 # --- 3. THE MAIN SENSOR DECORATOR ---
-def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None, action: str = None, budget_pool_id: str = None, enforcement: str = None, posture: str = None, returns_sensitive: bool = False, sends_out: bool = False, verify=None, effect: str = None):
+def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None, action: str = None, budget_pool_id: str = None, enforcement: str = None, posture: str = None, returns_sensitive: bool = False, sends_out: bool = False, verify=None, effect: str = None, record_id: str = None):
     """Wrap a tool function so AgentX vets every call.
 
     ``verify`` reads the change back after the tool has run, so the agent cannot report a write
@@ -9955,6 +10276,14 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
     (with ``agentx_sdk.task()`` or ``AGENTX_KEEP_ARG_VALUES=1``), and ``agentx match`` checks a
     ``"books"`` tool's calls against your calendar. Without it, the report names the tool as not
     checked and shows the line to add. Nothing reads meaning into the tool's name.
+
+    ``record_id`` names the field of what this tool returns that is the id of the record it made
+    or changed (``"ticket_id"``, ``"ticket.id"`` for one object down). Without it, the result's own
+    ``id``, ``uuid`` or ``sid`` is taken, the field a known tool uses (a Jira ``key``), or the id of
+    the one object it wraps under ``data``, ``result``, ``record``, ``item`` or ``object``; a
+    related id such as ``ticket_id``, or an object named for a thing (``ticket``), never is. The ledger keeps a keyed hash of that id,
+    never the id, and ``agentx match`` uses it to find the call's record in an export exactly, with
+    argument values off.
 
     ``returns_sensitive=True`` marks the prose this tool returns as sensitive (text of 20
     characters or more, more than one word), and
@@ -10005,6 +10334,9 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
     if effect is not None and effect not in runs_module.EFFECTS:
         raise ValueError('effect= must be one of %s, so agentx match knows what the tool does. Got %r.'
                          % (", ".join('"%s"' % e for e in runs_module.EFFECTS), effect))
+    if record_id is not None and (not isinstance(record_id, str) or not record_id.strip()):
+        raise TypeError('record_id= must name a field of what the tool returns, such as "id" or '
+                        '"ticket.id". Got %r.' % (record_id,))
     if enforcement is not None:
         warnings.warn(
             "agentx_protect(enforcement=...) is deprecated; use posture=... instead. "
@@ -10291,7 +10623,9 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             # args shipped as None. The documented retry pattern was a one-kwarg bypass of
             # the keyless shield AND every gateway detector. Verified: run_sql(q="DROP TABLE
             # users") blocks, run_sql(q="DROP TABLE users", receipt_id="r1") executed.
-            receipt_id = kwargs.pop("receipt_id", None)
+            # A door whose arguments are the tool's own (an MCP tool may take `receipt_id`)
+            # keeps it as an argument: popping it would hide it from the check and the tool.
+            receipt_id = None if _door("receipt_is_argument") else kwargs.pop("receipt_id", None)
 
             # TWO INDEPENDENT FAILURE DOMAINS, and that separation is the point.
             #
@@ -10334,24 +10668,36 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
 
             # --- domain 1: the bound signature -> structured args (+ flattened text) ------
             try:
-                if _func_sig is None:
-                    raise ValueError("uninspectable signature")
-                bound_args = _func_sig.bind(*args, **kwargs)
-                bound_args.apply_defaults()
-
-                if extract_query_func is None:
-                    shield_args = {}
+                # A door that is not a Python function (the MCP client) hands over the tool's
+                # own arguments: every one is the agent's, whatever its name (`client`,
+                # `file-path`), and the shield reads them by name as the proxy's check does,
+                # beside the text the door's extractor builds.
+                door_args = _door("arguments")
+                if isinstance(door_args, dict):
+                    bound_items = list(door_args.items())
                 else:
+                    door_args = None
+                    if _func_sig is None:
+                        raise ValueError("uninspectable signature")
+                    bound_args = _func_sig.bind(*args, **kwargs)
+                    bound_args.apply_defaults()
+                    bound_items = list(bound_args.arguments.items())
+
+                if extract_query_func is None or door_args is not None:
+                    shield_args = {}
+                if extract_query_func is not None:
                     site_args = {}
-                for param_name, param_value in bound_args.arguments.items():
+                for param_name, param_value in bound_items:
                     # Filter database/network context objects that poison hyper-space weights
-                    if param_name in ("self", "cls", "conn", "cursor", "db_session", "client"):
+                    if door_args is None and param_name in (
+                            "self", "cls", "conn", "cursor", "db_session", "client"):
                         continue
 
                     if site_args is not None:
                         site_args[param_name] = param_value
-                    if extract_query_func is None:
+                    if shield_args is not None:
                         shield_args[param_name] = param_value
+                    if extract_query_func is None:
                         # Only the no-extractor path needs the flattened text. Building it
                         # anyway meant a full json.dumps of every dict arg on exactly the
                         # path integrators choose BECAUSE their payloads are large.
@@ -10486,7 +10832,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             # documented retry into a shield bypass. This line is kept as a no-op guard so a
             # caller path that somehow reintroduces the key still cannot leak it into
             # func(*args, **kwargs) below, where a typed tool without **kwargs would TypeError.
-            receipt_id = kwargs.pop("receipt_id", receipt_id)
+            if not _door("receipt_is_argument"):
+                receipt_id = kwargs.pop("receipt_id", receipt_id)
 
             # The local strike count is no longer forwarded to the gateway — the gateway
             # OWNS the online count + the Path B decision now (issue #80). The only
@@ -10922,11 +11269,16 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     # The names go with the text, on the path where we built the text. A
                     # reflection failure leaves `shield_args` partial or None and the
                     # shield reads the flattened text as before.
+                    # The MCP client door reads the call as the agentx-mcp proxy does: the bare
+                    # tool name in front of the text, the server's declared schema, its own door.
                     matched_policy = evaluate_call_keyless(
                         query, table_copies=_run_copies,
                         arguments=shield_args if reflect_err is None else None,
-                        tool_name=func_name, agent_id=agent_id,
-                        site_arguments=site_args)
+                        tool_name=_door("bare_name") or func_name, agent_id=agent_id,
+                        site_arguments=site_args,
+                        name_leads=bool(_door("name_leads")),
+                        declared_args=_door("declared_args"),
+                        own_tool_door=bool(_door("own_tool_door")))
                     # The flow rule: a sensitive value an earlier protected tool returned,
                     # leaving through this call. Decided here on every install, key or no key,
                     # and BEFORE a match is handed to the gateway: the gateway never sees what a
@@ -11544,7 +11896,12 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                               eval_res.get("policy_triggered") or "Human Approval Required")
 
                 receipt_id = eval_res.get("receipt_id")
-                
+                # A door that cannot wait (the MCP client: its client may time out in seconds)
+                # is answered now. The call is not run; the held row above says so.
+                if _door("no_hold_wait"):
+                    return HeldNow(eval_res.get("policy_triggered") or "Human Approval Required",
+                                   receipt_id)
+
                 api_key = resolve_api_key()
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
                 
@@ -11867,12 +12224,24 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 honoured = [t for t in decision.scrub_targets
                             if str(t).upper() in _SCRUB_REGEX_MAP]
                 if honoured:
-                    print(f"🧹 [AgentX SDK] Local DLP Active. Scrubbing {honoured} from output...")
+                    # stderr, as the line beside it: stdout may be a protocol stream (a stdio MCP
+                    # server under `agentx run`), and a non-JSON line there drops the session.
+                    print(f"🧹 [AgentX SDK] Local DLP Active. Scrubbing {honoured} from output...",
+                          file=sys.stderr)
                 if unhonoured:
                     print(f"⚠️  [AgentX SDK] Asked to scrub {unhonoured}, which this build cannot "
                           f"redact. Those values were NOT removed.", file=sys.stderr)
                 return _scrub_pii(result, decision.scrub_targets)
             return result
+
+        def _tell_door_scrub(decision):
+            """A door that returns its own object, not this function's return value (the MCP
+            client patch returns the server's CallToolResult), scrubs that object itself. Told
+            before the tool runs, so an error result the tool raises is scrubbed too."""
+            if getattr(decision, "scrub_targets", None):
+                door = door_var.get()
+                if isinstance(door, dict):
+                    door["scrub_targets"] = list(decision.scrub_targets)
 
         def _read_back_row(args, kwargs, words, status, shape=None, posture=None):
             """The second row for a call `verify=` read back: CONFIRMED or UNCONFIRMED, with the
@@ -12121,26 +12490,81 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 return None
             return "confirmed" if unconfirmed is None else unconfirmed.reason
 
-        def _note_later(args, kwargs, read_back, raised=None, at=None):
+        def _found(raw):
+            """(the record ids `raw` names, their keyed-hash link) for a tool that returned:
+            `_hook_note.record_ids` read with this tool's `record_id=`. ([], None) when it names
+            none. Read here, in the caller's thread, before anything else holds the result.
+            Never raises."""
+            try:
+                ids = _hook_note.record_ids(raw, _func_name, record_id)
+                if not ids:
+                    return [], None
+                return ids, _hook_note.record_link(raw, _func_name, db_module.DB_PATH, record_id,
+                                                   ids=ids)
+            except Exception:
+                return [], None
+
+        def _wants_result(call_state):
+            """Whether anything will keep what this call returned: a row of its own on the ledger,
+            or a run-file line. Asked before the result is read, so a call nothing records pays
+            nothing for it."""
+            try:
+                return bool(call_state.get("rows")) or runs_module.current_task() is not None \
+                    or runs_module.keeping_values()
+            except Exception:
+                return False
+
+        def _note_result(call_state, raw, ok, link=None):
+            """What the tool returned, as its shape and record link, onto the rows this call's
+            check wrote (`db.call_rows`), on the run file's writer thread: the shape reads the
+            whole result, and the caller does not wait for it. Never raises."""
+            try:
+                rows = list(call_state.get("rows") or ())
+                if not rows:
+                    return
+                path = db_module.DB_PATH
+                # An error's words are read here, on the caller's thread: its size is all the
+                # shape keeps of it.
+                value = raw if ok else str(raw)
+
+                def write():
+                    # A result the caller changes while this reads it (a dict it keeps filling)
+                    # costs this call's shape, never the writer.
+                    try:
+                        shape = _hook_note.result_shape(value, ok)
+                    except Exception:
+                        return
+                    if link:
+                        shape["link"] = link
+                    db_module.record_result_rows(rows, shape, path)
+                # Not waited for: nothing reads a result's shape when the call returns, and a
+                # synchronous tool would otherwise pay a second transaction on every call.
+                runs_module.write_later(write)
+            except Exception:
+                pass
+
+        def _note_later(args, kwargs, read_back, raised=None, at=None, found=None):
             """A call that ran, for the local run file (`runs.py`), as a function to run: None when
             nothing is to be written (no task running and AGENTX_KEEP_ARG_VALUES unset, at the
             cost of one lookup). The task and run are read here, in the caller's context; the
             write is the returned function's, so an async tool runs it off its event loop.
-            Never raises."""
+            `found` is `_found`'s answer for what the tool returned. Never raises."""
             try:
                 if runs_module.current_task() is None and not runs_module.keeping_values():
                     return None
                 named = {k: v for k, v in _verify_arguments(_func_sig, args, kwargs).items()
                          if k not in ("self", "cls")}
+                ids, link = found or ([], None)
                 return runs_module.note_call_later(_func_name, named, read_back, raised, at,
-                                                   effect=effect, agent=agent_id)
+                                                   effect=effect, agent=agent_id, link=link,
+                                                   record_ids=ids)
             except Exception:
                 return None
 
-        def _note_run(args, kwargs, read_back, raised=None, at=None):
+        def _note_run(args, kwargs, read_back, raised=None, at=None, found=None):
             """A sync tool's line, through the run file's one writer (`runs.write_soon`): not waited
             for when the tool was called on an event loop, so the loop does not wait on the file."""
-            later = _note_later(args, kwargs, read_back, raised, at)
+            later = _note_later(args, kwargs, read_back, raised, at, found)
             if later is not None:
                 runs_module.write_soon(later)
 
@@ -12151,11 +12575,11 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             if later is not None:
                 runs_module.write_soon(later)
 
-        async def _note_run_async(args, kwargs, read_back, raised=None, at=None):
+        async def _note_run_async(args, kwargs, read_back, raised=None, at=None, found=None):
             """The same, written on the run file's own thread (`runs.writer()`), never the pool the
             gateway calls and approval waits use, and shielded: a cancellation of the agent's task
             still lets the line finish."""
-            later = _note_later(args, kwargs, read_back, raised, at)
+            later = _note_later(args, kwargs, read_back, raised, at, found)
             if later is not None:
                 try:
                     await asyncio.shield(
@@ -12168,6 +12592,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             terminal verdict straight back."""
             if isinstance(decision, _ExecuteTool):
                 _remember_copy_on_run(call_state)
+                _tell_door_scrub(decision)
                 # Before the scrub: `verify=` compares the tool's real result. When it does not
                 # confirm, that result never reaches the agent, so there is nothing to scrub or
                 # to remember.
@@ -12178,14 +12603,17 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     # Its work may have landed before the error (a text sent, then a timeout
                     # reading the answer): noted, marked, so its record is not a change with no
                     # call behind it.
+                    _note_result(call_state, exc, False)
                     _note_run(args, kwargs, None, type(exc).__name__, at)
                     raise
+                found = _found(raw) if _wants_result(call_state) else None
+                _note_result(call_state, raw, True, found[1] if found else None)
                 try:
                     unconfirmed = _read_back(args, kwargs, raw)
                 except AgentXUnconfirmedError as exc:
-                    _note_run(args, kwargs, exc.reason, at=at)
+                    _note_run(args, kwargs, exc.reason, at=at, found=found)
                     raise
-                _note_run(args, kwargs, _read_back_word(unconfirmed), at=at)
+                _note_run(args, kwargs, _read_back_word(unconfirmed), at=at, found=found)
                 if unconfirmed is not None:
                     return unconfirmed
                 result = _apply_scrub(raw, decision)
@@ -12211,27 +12639,39 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 # can never starve the host app's own run_in_executor / to_thread
                 # (#115 finding 2). copy_context() carries the trace into the worker.
                 loop = asyncio.get_running_loop()
-                ctx = contextvars.copy_context()
                 # `call_state` is a plain dict shared by reference into the worker (the
                 # context is copied; the dict object is not), which `_decide` fills with the
                 # flattened query and this run's copy map for the execute gate below.
                 call_state = {}
-                decision = await loop.run_in_executor(
-                    _get_async_executor(), lambda: ctx.run(_decide_watched, args, kwargs, call_state)
-                )
+                # The rows this call's check writes (`db.call_rows`): set before the context is
+                # copied, so the copy shares the list, and ended once the check is done.
+                rows, rows_token = db_module.call_rows()
+                ctx = contextvars.copy_context()
+                try:
+                    decision = await loop.run_in_executor(
+                        _get_async_executor(), lambda: ctx.run(_decide_watched, args, kwargs, call_state)
+                    )
+                finally:
+                    db_module.end_call_rows(rows_token)
+                call_state["rows"] = rows
                 if isinstance(decision, _ExecuteTool):
                     _remember_copy_on_run(call_state)
+                    _tell_door_scrub(decision)
                     at = runs_module.started()    # the line carries when the tool started
                     try:
                         raw = await func(*args, **kwargs)
                     except asyncio.CancelledError:
                         # Cancelled mid-call (a timeout around the agent): its work may have
                         # landed, so it is noted as raised.
+                        _note_result(call_state, "CancelledError", False)
                         _note_cancelled(args, kwargs, None, "CancelledError", at)
                         raise
                     except Exception as exc:
+                        _note_result(call_state, exc, False)
                         await _note_run_async(args, kwargs, None, type(exc).__name__, at)
                         raise
+                    found = _found(raw) if _wants_result(call_state) else None
+                    _note_result(call_state, raw, True, found[1] if found else None)
                     try:
                         unconfirmed = await _read_back_async(args, kwargs, raw)
                     except asyncio.CancelledError:
@@ -12260,9 +12700,10 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                         _note_cancelled(args, kwargs, "could_not_check", None, at)
                         raise
                     except AgentXUnconfirmedError as exc:
-                        await _note_run_async(args, kwargs, exc.reason, at=at)
+                        await _note_run_async(args, kwargs, exc.reason, at=at, found=found)
                         raise
-                    await _note_run_async(args, kwargs, _read_back_word(unconfirmed), at=at)
+                    await _note_run_async(args, kwargs, _read_back_word(unconfirmed), at=at,
+                                          found=found)
                     if unconfirmed is not None:
                         return unconfirmed
                     result = _apply_scrub(raw, decision)
@@ -12276,6 +12717,13 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             call_state = {}
-            return _finish_sync(_decide_watched(args, kwargs, call_state), args, kwargs, call_state)
+            # The rows this call's check writes (`db.call_rows`), so its result lands on them.
+            rows, rows_token = db_module.call_rows()
+            try:
+                decision = _decide_watched(args, kwargs, call_state)
+            finally:
+                db_module.end_call_rows(rows_token)
+            call_state["rows"] = rows
+            return _finish_sync(decision, args, kwargs, call_state)
         return wrapper
     return decorator

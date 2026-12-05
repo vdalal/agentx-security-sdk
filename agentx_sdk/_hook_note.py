@@ -27,6 +27,9 @@ SESSIONS_DIR = os.path.join(".agentx", "hook-sessions")
 # shape, waiting for the hook (`hook.flush_results`) to write them onto the calls' ledger rows.
 MODEL_FILE = "model-latest"
 RESULTS_FILE = "results.jsonl"
+# The turn the session is on: {"n": <prompts so far>, "turn": <its id>}, rewritten at each prompt,
+# read by every call's check for the ledger's `turn_id`.
+TURN_FILE = "turn-latest"
 # A result's top-level field names kept in its shape, at most.
 RESULT_FIELDS_MAX = 20
 # The same switch and the same cut as the run file (`runs.KEEP_VALUES_ENV`, `runs._text`): what a
@@ -69,6 +72,60 @@ def session_dir(project, session_id):
     return os.path.join(project, SESSIONS_DIR, key)
 
 
+def _prompt_id(event):
+    value = event.get("prompt_id")
+    return str(value)[:64] if isinstance(value, (str, int)) and str(value).strip() else None
+
+
+def start_turn(event):
+    """A prompt was submitted: the session's next turn starts. Its id is the event's `prompt_id`
+    when the agent sends one, else "p<n>-<tag>", the n-th prompt of the session, the tag made when
+    the count starts. The tag keeps a resumed session's turns apart from its earlier ones: the count
+    starts again once the session's folder is cleared (at its end, or by the week's prune), and
+    "p1" again would merge two requests into one turn. Kept in the session's folder for each call's
+    check to read (`session_turn`). Returns the id, or None. Never raises."""
+    try:
+        folder = session_dir(project_dir(event), event.get("session_id"))
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, TURN_FILE)
+        n, tag = 0, None
+        try:
+            with open(path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            n, tag = int(saved.get("n") or 0), saved.get("tag")
+        except Exception:
+            pass
+        if not 0 <= n < 10 ** 6:                 # read from a file the agent can write
+            n, tag = 0, None
+        # The file sits where the agent can write: only a tag this code could have made is kept.
+        if not (isinstance(tag, str) and len(tag) == 6 and all(c in "0123456789abcdef" for c in tag)):
+            tag = os.urandom(3).hex()
+        turn = _prompt_id(event) or "p%d-%s" % (n + 1, tag)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"n": n + 1, "tag": tag, "turn": turn}, fh)
+        os.replace(tmp, path)
+        return turn
+    except Exception:
+        return None
+
+
+def session_turn(project, event):
+    """The turn a call belongs to: the event's own `prompt_id` when it carries one, else the turn
+    the session's last prompt started (`start_turn`), else None (no prompt seen in this session,
+    as when the hook was installed mid-session). Never raises."""
+    own = _prompt_id(event)
+    if own:
+        return own
+    try:
+        with open(os.path.join(session_dir(project, event.get("session_id")), TURN_FILE),
+                  encoding="utf-8") as fh:
+            turn = json.load(fh).get("turn")
+        return str(turn)[:64] if turn else None
+    except Exception:
+        return None
+
+
 def call_record_name(call_id):
     return hashlib.sha256(str(call_id).encode("utf-8")).hexdigest()[:24] + ".json"
 
@@ -85,12 +142,245 @@ def result_shape(response, ok=True):
     if isinstance(response, str):
         text = response
     else:
+        # An object JSON has no form for is measured by its type's name, never by calling its own
+        # __str__: the decorator reads a result on its writer thread, where an ORM object's __str__
+        # could touch a session the caller is using.
         try:
-            text = json.dumps(response, default=str)
+            text = json.dumps(response, default=_opaque)
         except Exception:
-            text = str(response)
-    fields = sorted(str(k)[:40] for k in response)[:RESULT_FIELDS_MAX] if isinstance(response, dict) else []
-    return {"ok": bool(ok), "size": len(text), "fields": fields}
+            text = _opaque(response)
+    shape = {"ok": bool(ok), "size": len(text), "fields": []}
+    if isinstance(response, dict):
+        shape.update(field_names(response))
+    return shape
+
+
+def _opaque(value):
+    return "<%s>" % type(value).__name__
+
+
+def field_names(obj):
+    """{"fields": [...]} and, when some were left out, {"other_fields": n}, for an object's top-level
+    keys. Only a key shaped like a field name is kept (letters, digits and _, at most 40, starting
+    with a letter or _, no run of three digits): a map keyed by its data (an email, a ticket's key
+    PROJ-123, an order number) would otherwise put that data on the ledger. The rest are counted.
+    What it cannot tell from a field name: a map keyed by short words that are data (logins,
+    first names, short hex ids), which are kept as names."""
+    import re
+    names, other = [], 0
+    for k in obj:
+        k = str(k)
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,39}", k) and not re.search(r"\d{3}", k):
+            names.append(k)
+        else:
+            other += 1
+    out = {"fields": sorted(names)[:RESULT_FIELDS_MAX]}
+    if other:
+        out["other_fields"] = other
+    return out
+
+
+# --- WHICH RECORD A CALL MADE OR CHANGED, AS A KEYED HASH ----------------------------------------
+#
+# The ledger's `record_link`: an HMAC of each record id the tool returned, keyed with a secret kept
+# beside the ledger (`<ledger>.link-key`, covered by the `.agentx.db*` line the SDK already asks
+# for), never the id itself. `agentx match` hashes an export's record ids with the same secret and
+# joins a call to its record exactly, with argument values off. Here, in the standard-library file,
+# because the after-the-call note computes it in a process that never imports the package.
+#
+# WHICH RETURNED FIELD IS THE RECORD ID: ONE FIELD, NEVER A GUESS AMONG SEVERAL. The declared field
+# (the decorator's `record_id=`), else the tool's listed field (RECORD_ID_FIELDS), else the result's
+# own `id`, `uuid` or `sid`, else the own id of the one object it wraps under a generic key (`data`,
+# `result`, `record`, `item`, `object`). Never a related id (`ticket_id`, `requester_id`), and never
+# an object named for a thing (`ticket`, `customer`, `user`): a word of the tool's name was tried,
+# and it names a related record as often as the record itself (`close_ticket_for_customer`). Each
+# guess beyond these was, in review, a way to put a call on a record it did not make or change. A
+# tool whose record id is elsewhere says so with `record_id=` (`"ticket.id"`).
+_WRAPPERS = {"data", "result", "record", "item", "object"}
+LINK_KEY_SUFFIX = ".link-key"
+LINK_FIELDS_MAX = 1
+# What an MCP tool result's envelope holds (`result_object`), and the block types MCP defines.
+_ENVELOPE_KEYS = {"content", "isError", "structuredContent", "_meta"}
+_MCP_BLOCKS = {"text", "image", "audio", "resource", "resource_link"}
+LINK_TEXT_MAX = 100000             # characters of a text answer read for a record id
+_LINK_HEX = 32                     # 128 bits of the HMAC: plenty to tell records apart
+_ID_NAMES = ("id", "uuid", "sid")
+# Fields the name guess leaves out, per tool: every word on the left in the tool's name (split at
+# `_`, `-`, `.`, `/`, `__` and case changes), then the field. A tool not named here is read by the
+# guess alone; a wrong field here costs only a hash that matches nothing.
+RECORD_ID_FIELDS = (
+    (("jira",), "key"),              # PROJ-123, the id people and exports use
+    (("linear",), "identifier"),     # ENG-123
+    (("github", "issue"), "number"),
+    (("github", "pull"), "number"),
+    (("slack",), "ts"),              # a message's id within its channel
+)
+
+
+def _tool_words(tool):
+    import re
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(tool or ""))
+    return set(w for w in re.split(r"[^A-Za-z0-9]+", text.lower()) if w)
+
+
+def _id_value(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, str)):
+        text = str(value).strip()
+        return text if text and len(text) <= 200 else None
+    return None
+
+
+
+def result_object(response):
+    """The object a tool returned, if it returned one: a dict as it is; an MCP result's
+    `structuredContent`, or its first text block when that holds a JSON object; a JSON object in a
+    string. None otherwise."""
+    value = response
+    if isinstance(value, dict) and isinstance(value.get("structuredContent"), dict):
+        return value["structuredContent"]
+    # An MCP result's envelope only: a tool's own record can have a `content` list of its own (a
+    # document's paragraphs, a rich-text body whose blocks carry a "type"), and its `id` is the
+    # record's. An envelope says so (isError), holds only envelope keys, or holds MCP's own blocks.
+    # A dict with an id of its own is a record (a chat message has typed text blocks too).
+    if isinstance(value, dict) and isinstance(value.get("content"), list) and (
+            "isError" in value or set(value) <= _ENVELOPE_KEYS or (value["content"] and all(
+                isinstance(b, dict) and b.get("type") in _MCP_BLOCKS for b in value["content"])
+                and _own_id(value) is None)):
+        value = value["content"]
+    if isinstance(value, list):
+        texts = [b.get("text") for b in value if isinstance(b, dict) and b.get("type") == "text"]
+        value = texts[0] if texts else None
+    if isinstance(value, str):
+        text = value.strip()
+        # Text past LINK_TEXT_MAX is not read: the decorator reads it on the caller's thread, and a
+        # 470 KB answer of many small objects took 3.7 ms to parse. A record a call made or changed
+        # comes back in a small answer, not in a listing that size.
+        if not text.startswith("{") or len(text) > LINK_TEXT_MAX:
+            return None
+        try:
+            value = json.loads(text)
+        except Exception:
+            return None
+    return value if isinstance(value, dict) else None
+
+
+def _at(obj, path):
+    for part in str(path).split("."):
+        if not isinstance(obj, dict) or part not in obj:
+            return None
+        obj = obj[part]
+    return obj
+
+
+def _own_id(obj):
+    """(field, id) for an object's own `id`, `uuid` or `sid` (in that order), or None."""
+    for want in _ID_NAMES:
+        for name in obj:
+            if str(name).lower() == want:
+                v = _id_value(obj[name])
+                if v:
+                    return str(name), v
+    return None
+
+
+def record_ids(response, tool=None, declared=None):
+    """[(field, id)] for the one record id in what a tool returned, or []: the declared field, else
+    the tool's listed field, else the result's own id, else the own id of the one object it wraps
+    under a generic key. One field, never a guess among several (the comment above
+    LINK_KEY_SUFFIX says why)."""
+    obj = result_object(response)
+    if obj is None:
+        return []
+    if declared:
+        v = _id_value(_at(obj, declared))
+        return [(str(declared), v)] if v else []
+    words = _tool_words(tool)
+    for need, field in RECORD_ID_FIELDS:
+        if set(need) <= words:
+            v = _id_value(_at(obj, field))
+            if v:
+                return [(field, v)]
+    own = _own_id(obj)
+    if own:
+        return [own]
+    # Only a generic wrapper: an object named for a thing (`ticket`, `customer`) may be another
+    # record, so it is never guessed; `record_id=` names it.
+    wrapped = [(n, obj[n]) for n in obj if isinstance(obj[n], dict) and str(n).lower() in _WRAPPERS]
+    wrapped = [(n, _own_id(v)) for n, v in wrapped]
+    wrapped = [(n, inner) for n, inner in wrapped if inner]
+    if len(wrapped) == 1:
+        name, inner = wrapped[0]
+        return [("%s.%s" % (name, inner[0]), inner[1])]
+    return []
+
+
+_LINK_KEYS = {}
+
+
+def link_key(ledger_path, create=True):
+    """This ledger's secret for record links, as bytes, made on first use (32 random bytes, hex, in
+    `<ledger>.link-key`, readable by its owner only); None when it cannot be read or made. Two
+    processes making it at once: one wins, the other reads the winner's. Kept for the process once
+    read: a protected call does not read the file each time."""
+    path = os.path.abspath(str(ledger_path) + LINK_KEY_SUFFIX)
+    if path in _LINK_KEYS:
+        return _LINK_KEYS[path]
+    for _ in range(2):
+        try:
+            with open(path, encoding="ascii") as fh:
+                text = fh.read().strip()
+            if len(text) == 64 and all(c in "0123456789abcdef" for c in text):
+                _LINK_KEYS[path] = bytes.fromhex(text)
+                return _LINK_KEYS[path]
+            return None                         # being written, or not ours: no link this time
+        except FileNotFoundError:
+            if not create:
+                return None
+        except Exception:
+            return None
+        try:
+            folder = os.path.dirname(os.path.abspath(path))
+            if not os.path.isdir(folder):
+                return None
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="ascii") as fh:
+                fh.write(os.urandom(32).hex())
+        except FileExistsError:
+            continue                            # another process made it: read theirs
+        except Exception:
+            return None
+    return None
+
+
+def link_hash(key, value):
+    """The keyed hash of one record id: what the ledger keeps, and what `agentx match` computes
+    from an export's id to find it."""
+    import hmac
+    return hmac.new(key, str(value).strip().encode("utf-8"), hashlib.sha256).hexdigest()[:_LINK_HEX]
+
+
+def record_link(response, tool, ledger_path, declared=None, ids=None):
+    """The ledger's `record_link` for what a tool returned: the keyed hash of its one record id
+    (`record_ids`), or None when it named none (or the secret cannot be had). Never the id. `ids` is
+    `record_ids`' answer when the caller already has it, so the result is read once. Never raises."""
+    try:
+        if ids is None:
+            ids = record_ids(response, tool, declared)
+        if not ids:
+            return None
+        key = link_key(ledger_path)
+        if key is None:
+            return None
+        hashes = []
+        for _, v in ids:
+            h = link_hash(key, v)
+            if h not in hashes:
+                hashes.append(h)
+        return ",".join(hashes)
+    except Exception:
+        return None
 
 
 # The run file's size cap and cut, as `runs._MAX_BYTES` and `runs._cut` (this file imports only
@@ -131,12 +421,17 @@ def keeping_values():
     return os.environ.get(KEEP_VALUES_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def values_path(project):
-    """The run file beside this project's ledger, as the hook names the ledger (`hook._record`)."""
+def ledger_path(project):
+    """This project's ledger, as the hook names it (`hook._record`)."""
     ledger = os.environ.get(LEDGER_ENV) or ".agentx.db"
     if not os.path.isabs(ledger):
         ledger = os.path.join(project, ledger)
-    return ledger + RUNS_SUFFIX
+    return ledger
+
+
+def values_path(project):
+    """The run file beside this project's ledger."""
+    return ledger_path(project) + RUNS_SUFFIX
 
 
 def _cut(text):
@@ -168,12 +463,17 @@ def note_model(stdin=None, key="model"):
 
 def note_text(stdin=None, kind="goal"):
     """UserPromptSubmit (`prompt`, the goal) and Stop (`last_assistant_message`, what the agent
-    said): written to the run file beside the ledger, only with AGENTX_KEEP_ARG_VALUES=1. Prints
-    nothing, so the conversation is unchanged."""
+    said): written to the run file beside the ledger, only with AGENTX_KEEP_ARG_VALUES=1. A prompt
+    starts the session's next turn either way (`start_turn`), so the ledger's calls carry it with
+    values off. Each line carries its turn. Prints nothing, so the conversation is unchanged."""
     try:
+        event = read_event(stdin or sys.stdin) or {}
+        if kind == "goal":
+            turn = start_turn(event)
+        else:
+            turn = session_turn(project_dir(event), event)
         if not keeping_values():
             return 0
-        event = read_event(stdin or sys.stdin) or {}
         text = event.get("prompt" if kind == "goal" else "last_assistant_message")
         if not isinstance(text, str) or not text.strip():
             return 0
@@ -181,6 +481,8 @@ def note_text(stdin=None, kind="goal"):
                  "session": str(event.get("session_id") or ""), "text": _cut(text)}
         if event.get("prompt_id"):
             entry["prompt_id"] = str(event["prompt_id"])
+        if turn:
+            entry["turn"] = turn
         target = values_path(project_dir(event))
         _append(target, entry)
         # The run file's own cap: these lines are in the same file, so a busy project never grows
@@ -211,8 +513,14 @@ def _note_result(event, response, ok):
     folder = session_dir(project_dir(event), event.get("session_id"))
     if not os.path.exists(os.path.join(folder, call_record_name(call_id))):
         return
-    _append(os.path.join(folder, RESULTS_FILE), {"session": str(event.get("session_id") or ""),
-                                                 "call": str(call_id), "shape": result_shape(response, ok)})
+    entry = {"session": str(event.get("session_id") or ""), "call": str(call_id),
+             "shape": result_shape(response, ok)}
+    # The record the call made or changed, as its keyed hash only: this file waits in the
+    # project's folder until the check writes it onto the row, so the id itself never lands here.
+    link = record_link(response, event.get("tool_name"), ledger_path(project_dir(event))) if ok else None
+    if link:
+        entry["link"] = link
+    _append(os.path.join(folder, RESULTS_FILE), entry)
 
 
 def _record_asked_call_ran(event):

@@ -1,4 +1,8 @@
-__version__ = "0.5.15"
+__version__ = "0.6.0"
+# 0.6.0, not 0.5.16: `agentx run` records an agent with no code change, and every call now
+# names its turn. A new way in is worth the signal a minor number gives. 0.5.16 was never
+# published. A pin like `~=0.5.14` stays on 0.5.x and will not take this release; `>=0.5.14`
+# (agentx-mcp's floor) does.
 # 🔴 0.5.0, NOT 0.4.32, BECAUSE THE DEFAULT POSTURE FLIPPED. A keyless install that upgrades
 # across this line goes from blocking every catch to recording it and letting the call run.
 # No API changed, so a patch number would have been "honest" and would have told an
@@ -10,7 +14,7 @@ __version__ = "0.5.15"
 # The BUILD stamps the upload day into the package (build_stamp.py), so this in-tree
 # value is never hand-edited and does not move with __version__; it is only the
 # default a source checkout reads, and what the staleness tests read.
-__released__ = "2026-12-01"
+__released__ = "2026-12-05"
 
 # The rule "never ship SDK source under a version that is ALREADY published" still
 # stands; what is gone is the hand-maintained `__published__` constant that used to
@@ -73,10 +77,13 @@ from .decorators import (
 from .client import AgentXClient
 # What the agent was asked and said, kept on this machine for `agentx match` (runs.py).
 from .runs import task, reply
+# Tool calls checked and recorded with no decorator (instrumentation.py); `agentx run` arms it.
+from .instrumentation import instrument
 
 __all__ = [
     "task",
     "reply",
+    "instrument",
     "agentx_protect",
     "AgentXClient",
     "record_spend",

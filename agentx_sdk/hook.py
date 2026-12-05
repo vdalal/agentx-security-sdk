@@ -394,10 +394,10 @@ def _rule_change_rule(command):
     """The built-in team rule a command that changes the team rules matches, or None.
 
     THE RULE IS THE WORDS, NOT A SPELLING: the command holds the CLI (a word whose own name is
-    `agentx`, `agentx.exe` or `agentx_sdk.cli`, so not a folder in a path), `rule`, and `add` or
-    `remove` in any order, or `pull` as the subcommand; or it names `team-rules.json` with some shell writes,
+    `agentx`, `agentx.exe` or `agentx_sdk.cli`, so not a folder in a path), `rule`, and `add`,
+    `remove` or `pull`, in any order; or it names `team-rules.json` with some shell writes,
     such as rm, > and git checkout. The same for the environment map, which decides where a rule
-    kept to one environment applies: `agentx env set` or `remove`, or shell writes to
+    kept to one environment applies: `agentx`, `env` and `set` or `remove`, or shell writes to
     `environments.json`. Every spelling has those words (a wrapper, a subshell, a
     quoted path, flags anywhere), and the check is linear on any input. Two spelling patterns
     were tried first: one missed the wrappers, the next took minutes on a crafted command, past
@@ -419,23 +419,17 @@ def _rule_change_rule(command):
     names = {re.split(r"[\\/]", t)[-1] for t in tokens}
     cli = _names_the_cli(tokens)
     # `pull` rewrites the file too (code review): the agent's key can change the gateway's list,
-    # and a pull then writes that into the committed file. Only as the subcommand, the first word
-    # after `rule` that is not a flag, as `team_rules.main` reads it (it drops `--yes` from
-    # anywhere): `agentx rule --yes pull` is a pull, `git pull && agentx rule list` is ordinary
-    # work (scoped reviews). add and remove keep any order.
-    pulls = False
-    for i, t in enumerate(tokens):
-        if t == "rule":
-            after = [u for u in tokens[i + 1:] if not u.startswith("-")]
-            if after and after[0] == "pull":
-                pulls = True
-    changes = cli and "rule" in names and (bool(names & {"add", "remove"}) or pulls)
+    # and a pull then writes that into the committed file. In any order, like add and remove: read
+    # as the first word after `rule`, a redirect, a line break, a variable or xargs put another
+    # word there and the shell still pulled (`agentx rule 2>&1 pull`, `s=pull; agentx rule $s`,
+    # `echo pull | xargs agentx rule`). Splitting the command at `&&` and `|` would not close
+    # those: the word crosses from one part to the next. What it costs: `git pull && agentx rule
+    # list` is asked about too.
+    changes = cli and "rule" in names and bool(names & {"add", "remove", "pull"})
     # The environment map decides where a rule kept to one environment applies, so changing it is
-    # changing the rule: `agentx env set` / `remove` as the subcommand.
-    moves_env = cli and any(
-        t == "env" and [u for u in tokens[i + 1:] if not u.startswith("-")][:1] in (["set"],
-                                                                                   ["remove"])
-        for i, t in enumerate(tokens))
+    # changing the rule: `agentx env set` / `remove`, in any order for the same reason
+    # (`agentx env 2>&1 set dev ...`). `agentx env check "aws configure set ..."` is asked too.
+    moves_env = cli and "env" in tokens and bool(names & {"set", "remove"})
     # Some shell writes to the rules file or the map, such as rm, > and git checkout. A `>`
     # counts when the file is what it writes to, or when where it writes cannot be read (a
     # quote or `$` in it); `cat .agentx/team-rules.json 2>&1` reads the file.
@@ -1042,9 +1036,13 @@ def flush_results(project, session_id, folder=None):
                 try:
                     entry = json.loads(line)
                     shape = entry["shape"]
-                    shapes[_hook_note.trace_for(entry.get("session") or session_id, entry["call"])] = {
-                        "ok": bool(shape.get("ok")), "size": int(shape.get("size") or 0),
-                        "fields": [str(f)[:40] for f in (shape.get("fields") or [])][:_hook_note.RESULT_FIELDS_MAX]}
+                    # The names read again by the note's own rule: this file sits where the agent
+                    # can write, so a name shaped like data never reaches the row through it.
+                    names = _hook_note.field_names({str(f): None for f in (shape.get("fields") or [])})
+                    other = int(shape.get("other_fields") or 0) + names.pop("other_fields", 0)
+                    shapes[_hook_note.trace_for(entry.get("session") or session_id, entry["call"])] = dict(
+                        {"ok": bool(shape.get("ok")), "size": int(shape.get("size") or 0),
+                         "link": entry.get("link")}, **names, **({"other_fields": other} if other else {}))
                 except Exception:
                     continue
         from . import db
@@ -1103,6 +1101,10 @@ def _record(event, project, posture, tool_key, arguments, decision, challenge, r
     db.init_db()
     trace = _hook_note.trace_for(event.get("session_id"), event.get("tool_use_id") or uuid.uuid4().hex[:12])
     model = _session_model(project, event)
+    # The ledger's session and turn (`db`'s column comment): the agent's session id, and the turn
+    # its last prompt started.
+    turn = dict(session_id=str(event.get("session_id") or "")[:64] or None,
+                turn_id=_hook_note.session_turn(project, event))
     row_cap = decorators.row_cap_for_arguments(arguments)
     reversibility = decorators.reversibility_for_arguments(arguments)
     if decision is None and team is not None and team_stopped:
@@ -1115,7 +1117,7 @@ def _record(event, project, posture, tool_key, arguments, decision, challenge, r
                          amount=amount, target_class=target_class, quantity=quantity,
                          dest_hosts=db._dest_hosts_value(tool_key, arguments), row_cap=row_cap,
                          reversibility=reversibility,
-                         dest_domains=db._dest_domains_value(arguments), model=model)
+                         dest_domains=db._dest_domains_value(arguments), model=model, **turn)
     elif decision is None:
         matched = uncompared = None
         try:
@@ -1130,7 +1132,7 @@ def _record(event, project, posture, tool_key, arguments, decision, challenge, r
             pass
         db.record_call(trace, agent_id, tool_key, arguments, in_audit=posture == "audit",
                        matched_rule=matched, uncompared_rule=uncompared, row_cap=row_cap,
-                       reversibility=reversibility, model=model)
+                       reversibility=reversibility, model=model, **turn)
     else:
         # The call's shape (argument names, a magnitude bucket, a target class, the host),
         # never its values: the same reduction the passing row gets.
@@ -1138,7 +1140,7 @@ def _record(event, project, posture, tool_key, arguments, decision, challenge, r
         shape = dict(arg_names=names, amount=amount, target_class=target_class,
                      quantity=quantity, dest_hosts=db._dest_hosts_value(tool_key, arguments),
                      dest_domains=db._dest_domains_value(arguments),
-                     row_cap=row_cap, reversibility=reversibility, model=model)
+                     row_cap=row_cap, reversibility=reversibility, model=model, **turn)
         if posture == "audit":
             db.log_intercept(trace, agent_id, tool_key, decision.get("policy_id"),
                              decision.get("policy_name"), db.WOULD_BLOCK_STATUS,
@@ -1306,9 +1308,10 @@ def _remove(folder, paths):
         except OSError:
             pass
     _drop_leftovers(folder, "noted-")
-    # The session's model, and any result shape a call noted after the last flush: the session is
-    # over, so neither has a row still to come.
-    for name in (_hook_note.MODEL_FILE, _hook_note.RESULTS_FILE):
+    # The session's model, its turn counter, and any result shape a call noted after the last flush:
+    # the session is over, so none has a row still to come. A resumed session counts its turns
+    # afresh, under a new tag (`_hook_note.start_turn`), so they never merge with these.
+    for name in (_hook_note.MODEL_FILE, _hook_note.TURN_FILE, _hook_note.RESULTS_FILE):
         try:
             os.remove(os.path.join(folder, name))
         except OSError:

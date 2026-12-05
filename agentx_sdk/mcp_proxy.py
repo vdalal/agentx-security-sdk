@@ -110,7 +110,7 @@ try:
     # globals when CALLED, so binding the names early does not freeze the path that
     # _point_stores_at_mcp_home repoints at the per-user MCP ledger.
     from agentx_sdk.db import (init_db, log_intercept, log_self_correction, record_call,
-                               WOULD_BLOCK_STATUS, REFUSED_STATUS, HALTED_STATUS,
+                               record_result_shapes, WOULD_BLOCK_STATUS, REFUSED_STATUS, HALTED_STATUS,
                                read_novelty, advance_watermark, format_novelty_item, top_novelty,
                                current_call_shape, _call_shape, _dest_hosts_value,
                                _dest_domains_value, WATERMARK_SESSION,
@@ -1647,7 +1647,8 @@ def _report_pin_events(events, mode, drifted, session_stats, log):
                                   MCP_POISON_POLICY_NAME if kind == "poison"
                                   else MCP_DRIFT_POLICY_NAME,
                                   SERVER_EVENT_STATUS,
-                                  posture="enforce" if held_now else "audit")
+                                  posture="enforce" if held_now else "audit",
+                                  **_session_cols(session_stats))
                 except Exception:
                     pass
             if mode == "block" and drifted is not None:
@@ -1913,6 +1914,147 @@ def _count_block(session_stats):
     _note_own_agent_block(_MCP_AGENT_ID, session_stats)
 
 
+def _session_cols(session_stats):
+    """The ledger's session and turn for a row this proxy writes (`db`'s column comment): this
+    proxy's session, and no turn, said as "" so the SDK's own (a task running in this process) is
+    never read in: MCP never tells the proxy where a turn starts or ends."""
+    return {"session_id": session_stats.get("_trace_id") or None, "turn_id": ""}
+
+
+# Calls forwarded and not yet answered, at most this many: a server that never answers some ids
+# must not grow the map for the life of the session. The oldest goes first.
+_AWAITING_MAX = 500
+# The client's side adds to the map and the results worker takes from it: one lock for both.
+_awaiting_lock = threading.Lock()
+
+
+def _await_result(session_stats, req_id, trace, tool):
+    """Remember a forwarded call's ledger trace under its JSON-RPC id, so the server's answer to it
+    (`_note_tool_result`) writes the result's shape onto that row. An id-less call gets no answer,
+    so nothing is kept. Never raises."""
+    try:
+        if req_id is None:
+            return
+        with _awaiting_lock:
+            awaiting = session_stats.setdefault("_awaiting_result", {})
+            while len(awaiting) >= _AWAITING_MAX:
+                awaiting.pop(next(iter(awaiting)))
+            awaiting[json.dumps(req_id)] = (trace, str(tool))
+    except Exception:
+        pass
+
+
+def _note_tool_result(line, session_stats):
+    """The server's answer to a forwarded tools/call: its shape (`_hook_note.result_shape`: ok,
+    size, field names) and record link onto the call's ledger row. Read only for an id this proxy
+    is waiting on; the line itself is relayed untouched, before this runs. Never raises."""
+    try:
+        awaiting = session_stats.get("_awaiting_result")
+        if not awaiting:
+            return
+        msg = json.loads(line)
+        if not isinstance(msg, dict) or "id" not in msg or ("result" not in msg and "error" not in msg):
+            return
+        with _awaiting_lock:
+            waiting = awaiting.pop(json.dumps(msg.get("id")), None)
+        if waiting is None:
+            return
+        trace, tool = waiting
+        from . import _hook_note
+        result = msg.get("result")
+        ok = isinstance(result, dict) and not result.get("isError") and "error" not in msg
+        shape = _hook_note.result_shape(result if "error" not in msg else msg.get("error"), ok)
+        # The object the tool returned: its structured content, else its text when that is JSON.
+        # Its field names are that object's, never the MCP envelope's (content, isError).
+        obj = _hook_note.result_object(result) if ok else None
+        shape.pop("other_fields", None)
+        shape.update(_hook_note.field_names(obj) if obj else {"fields": []})
+        link = _hook_note.record_link(result, tool, _ledger_path()) if ok else None
+        if link:
+            shape["link"] = link
+        record_result_shapes({trace: shape})
+    except Exception:
+        pass
+
+
+# One daemon thread writes the answers, in arrival order. A daemon, not an executor: an executor's
+# thread is joined at interpreter exit, so a locked ledger could hold the proxy's exit for as long
+# as its queue lasts; a daemon is not waited for past the drain's own limit. The state is the
+# process's: agentx-mcp runs one proxy per process, and two proxies run on threads of one process
+# would share it (the first to end would stop the other's answers).
+_result_queue = None
+_result_worker_lock = threading.Lock()
+_results_closed = False
+
+
+def _result_loop(q, stop):
+    """Write the queued answers until the sentinel, or until `stop` is set: once the drain's time is
+    up, nothing more is taken from the queue. An answer already being written then still finishes."""
+    while True:
+        item = q.get()
+        if item is None or stop.is_set():
+            return
+        try:
+            item[0](*item[1:])
+        except Exception:
+            pass
+
+
+def _note_tool_result_soon(line, session_stats):
+    """`_note_tool_result` on the results thread, so the relay goes straight on to the next server
+    message. After the drain (the proxy is ending) an answer is not written. Inline when the thread
+    cannot be started. Never raises."""
+    global _result_queue
+    try:
+        with _result_worker_lock:
+            if _results_closed:
+                return
+            if _result_queue is None:
+                import queue
+                q, stop = queue.Queue(), threading.Event()
+                # Started before it is published: a queue nothing reads would hold every answer.
+                threading.Thread(target=_result_loop, args=(q, stop),
+                                 name="agentx-mcp-results", daemon=True).start()
+                _result_queue = (q, stop)
+            # Queued under the lock, so the drain cannot close between the check and the put and
+            # leave an answer that is written after it returned.
+            _result_queue[0].put((_note_tool_result, line, session_stats))
+    except Exception:
+        _note_tool_result(line, session_stats)
+
+
+def _open_results():
+    global _results_closed
+    with _result_worker_lock:
+        _results_closed = False
+
+
+def _drain_result_worker(timeout=5.0):
+    """At the proxy's end: the answers still queued are written before it exits, for at most
+    `timeout` seconds (a locked ledger must not hold the exit; what is left then is not written).
+    Later answers are not queued. Never raises."""
+    global _result_queue, _results_closed
+    try:
+        with _result_worker_lock:
+            _results_closed = True
+            held, _result_queue = _result_queue, None
+        if held is None:
+            return
+        q, stop = held
+        done = threading.Event()
+        q.put((done.set,))               # one thread: this runs after everything queued before it
+        if not done.wait(timeout):
+            stop.set()                   # time is up: the thread writes nothing more
+        q.put(None)
+    except Exception:
+        pass
+
+
+def _ledger_path():
+    from . import db
+    return db.DB_PATH
+
+
 def _record_unrun_call(session_stats, msg, status, why):
     """One ledger row for a tools/call this proxy stopped at an exit that wrote none: the
     decorator's rule (one row per call, whatever happened to it; `_record_not_run`). Same
@@ -1924,7 +2066,7 @@ def _record_unrun_call(session_stats, msg, status, why):
         session_stats["_ledger_seq"] = seq + 1
         log_intercept("%s-%d" % (session_stats.get("_trace_id") or "mcp-session", seq),
                       "mcp_proxy", str((msg.get("params") or {}).get("name")), None, why,
-                      status, posture="enforce")
+                      status, posture="enforce", **_session_cols(session_stats))
     except Exception:
         pass
 
@@ -2000,7 +2142,8 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
                                       # enforced this stop. Marked audit, the call would read
                                       # as one that ran undefended.
                                       "CHALLENGED", posture="enforce",
-                                      challenge_issued=coaching if req_id is not None else None)
+                                      challenge_issued=coaching if req_id is not None else None,
+                                      **_session_cols(session_stats))
                     except Exception:
                         pass
                     _flush_mcp_roster(session_stats)
@@ -2297,7 +2440,9 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
                             matched_rule=matched, uncompared_rule=uncompared,
                             row_cap=row_cap_for_arguments(params.get("arguments")),
                             reversibility=reversibility_for_arguments(
-                                params.get("arguments")))
+                                params.get("arguments")),
+                            **_session_cols(session_stats))
+                _await_result(session_stats, msg.get("id"), inv_trace, tool_key)
             except Exception:
                 pass
             # The numerator exists now; a menu seen before this call can be written.
@@ -2348,7 +2493,9 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
                               dest_hosts=_dest_hosts_value(
                                   tool_key, params.get("arguments"),
                                   session_stats.get("_tool_declared", {}).get(str(tool_key))),
-                              dest_domains=_dest_domains_value(params.get("arguments")))
+                              dest_domains=_dest_domains_value(params.get("arguments")),
+                              **_session_cols(session_stats))
+                _await_result(session_stats, msg.get("id"), wb_trace, tool_key)
             except Exception:
                 pass
             _flush_mcp_roster(session_stats)
@@ -2459,7 +2606,8 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
                           dest_hosts=_dest_hosts_value(
                               tool_key, params.get("arguments"),
                               session_stats.get("_tool_declared", {}).get(str(tool_key))),
-                          dest_domains=_dest_domains_value(params.get("arguments")))
+                          dest_domains=_dest_domains_value(params.get("arguments")),
+                          **_session_cols(session_stats))
         except Exception:
             pass
         # A stopped call is still a call the agent made: the roster's numerator exists.
@@ -2726,12 +2874,17 @@ def run_proxy(child_cmd, *, client_in, client_out, session_stats, log=None,
                         writer.relay(merged)
                         continue
                 writer.relay(line)
+                # After the relay, and on its own worker: a forwarded call's answer, as its shape and
+                # record link onto its row. The next server message never waits on the ledger.
+                if session_stats.get("_awaiting_result"):
+                    _note_tool_result_soon(line, session_stats)
         except Exception:
             pass
         finally:
             if close_client_on_child_exit:
                 writer.close()       # child died -> EOF the client so it doesn't hang
 
+    _open_results()                  # this run's answers are written (a previous run's drain closed it)
     pump = threading.Thread(target=_relay, daemon=True)
     pump.start()
 
@@ -2760,6 +2913,7 @@ def run_proxy(child_cmd, *, client_in, client_out, session_stats, log=None,
         if rc is None:           # couldn't determine the exit code: treat as failure.
             rc = 1               # (a clean rc==0 reaped during the grace window stays 0)
     pump.join(timeout=2)
+    _drain_result_worker()
     return rc if rc is not None else 0
 
 

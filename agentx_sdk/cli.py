@@ -183,7 +183,8 @@ def _rules_in_force_lines():
             n_checks = len(builtin_checks())
             lines.append(row % ("%d built-in check%s, ours" % (n_checks,
                                                                "" if n_checks == 1 else "s"),
-                                "what they watch for:  agentx audit"))
+                                # "listed:" so the MCP door's longer command still fits 75.
+                                "listed:  %s --checks" % _audit_cmd()))
         except Exception:
             pass
     # What the policies file arms beyond the shipped rules. Armed, and on no line here, while
@@ -504,12 +505,12 @@ def _render_offline_dashboard(gateway_url, mode="local"):
             _print_wrapped("Your agents are %s right now: a wrapped tool's calls are "
                            "recorded, and a call that trips the built-in floor is %s. "
                            "Offline, no gateway, no key. What the floor watches for is "
-                           "listed on %s." % (_state, _does, _audit_cmd()))
+                           "listed on %s --checks." % (_state, _does, _audit_cmd()))
         else:
             _print_wrapped("Wrap a tool (one decorator, or one line in mcp.json) and it is "
                            "%s from the next call: its calls are recorded, and a call that "
                            "trips the built-in floor is %s. Offline, no gateway, no key. "
-                           "What the floor watches for is listed on %s."
+                           "What the floor watches for is listed on %s --checks."
                            % (_state, _does, _audit_cmd()))
     else:
         print(f"❌ Gateway not reachable at {gateway_url} — the live dashboard is offline.")
@@ -1738,6 +1739,16 @@ def _collect_candidates():
     for i, m in enumerate(mcp_flat, start=1):
         m["seq"] = base2 + i
     return harvest, reframe_flat, rule_list, mcp_flat
+
+
+def _record_folder():
+    """The folder whose record (`.agentx.db`) this screen read: each folder has its own, so a
+    screen of someone else's calls says which one it is."""
+    try:
+        from . import db as _db
+        return os.path.dirname(os.path.abspath(_db.DB_PATH)) or "."
+    except Exception:
+        return "this folder"
 
 
 def _wrap(text, prefix, width=75, hang=""):
@@ -3824,8 +3835,16 @@ def _print_posture_command(posture, indent="      "):
             print(line)
     if not _claude_code_only():
         from .decorators import posture_command_lines
-        for line in posture_command_lines(posture, indent):
-            print(line)
+        # A record `agentx run` wrote gets its form (the bare command would start the agent with
+        # nothing checked); the plain form stays beside it when another Python door wrote too.
+        doors = _SCREEN_DOORS or {}
+        run_rows = doors.get("agentx_run") or 0
+        if run_rows:
+            for line in posture_command_lines(posture, indent, agentx_run=True):
+                print(line)
+        if not run_rows or (doors.get("code") or 0) > run_rows:
+            for line in posture_command_lines(posture, indent, agentx_run=False):
+                print(line)
 
 
 # Which doors wrote the record the current screen reads (`db.door_counts`), set at the top of
@@ -3904,6 +3923,55 @@ def _claude_code_reader():
 def _claude_code_only():
     """Every row of theirs came through the Claude Code hook."""
     return _claude_code_reader() and not _SCREEN_DOORS.get("code")
+
+
+def _print_coverage_limit():
+    """What this screen cannot see, and how to cover it: the one limit the reader can act on. Not on
+    the MCP door (its own screens carry its wrap guidance) and not for a Claude Code-only record (it
+    has no tool function to wrap)."""
+    if MCP_ENTRY or _claude_code_only():
+        return
+    # A reader with no call of their own on record (a ledger of our demo's only) has wrapped
+    # nothing: "so this is not all your agent did" and "another tool" are both false of them,
+    # and the line under the count already says to wrap one. They get the snippet only.
+    if isinstance(_SCREEN_DOORS, dict) and not any(_SCREEN_DOORS.values()):
+        print("  To wrap a tool:")
+        print("")
+        for _ln in wrap_snippet_lines("       "):
+            print(_ln)
+        return
+    # The sentence names what this reader's door records. An `agentx run` reader wrapped nothing:
+    # their MCP tool calls are recorded with no change, and a tool their agent defines in its own
+    # code (a LangChain @tool, an OpenAI function tool) is the one not seen.
+    if _agentx_run_only():
+        _print_wrapped("agentx run records your agent's MCP tool calls; a tool defined in your "
+                       "agent's own code (a LangChain @tool, an OpenAI function tool) is not "
+                       "recorded, so this is not all your agent did.")
+    elif _agentx_run_reader():
+        _print_wrapped("Only wrapped tools and the MCP calls agentx run records appear here, so "
+                       "this is not all your agent did.")
+    else:
+        print("  Only wrapped tools appear here, so this is not all your agent did.")
+    # A caveat that stops at the blind spot leaves the reader nothing to do, so it says how.
+    print("")
+    print("  To cover a tool defined in your code, wrap it:" if _agentx_run_reader()
+          else "  To cover another tool, wrap it:")
+    print("")
+    # The one snippet the demo footer prints, through the one helper (two spellings of one
+    # instruction two screens apart was a walk finding).
+    for _ln in wrap_snippet_lines("       "):
+        print(_ln)
+
+
+def _agentx_run_reader():
+    """The record holds MCP calls `agentx run` (or `instrument()`) recorded."""
+    return bool(_SCREEN_DOORS and _SCREEN_DOORS.get("agentx_run"))
+
+
+def _agentx_run_only():
+    """Every row of theirs outside the Claude Code hook came through `agentx run`: no wrapped tool.
+    (`door_counts`' "code" includes the `agentx run` rows.)"""
+    return _agentx_run_reader() and _SCREEN_DOORS.get("code", 0) == _SCREEN_DOORS.get("agentx_run", 0)
 
 def _print_enforce_command(indent="      "):
     """Kept as the name every enforce call site already uses. Thin on purpose."""
@@ -4053,8 +4121,9 @@ def _audit_usage():
     written.
     """
     return ("   Usage:  %s [--calls [--with-demo]] [--json] [--share] [--limit N | --all]\n"
-            "           %s [--require-calls] [--fail-on-rule-match]   (for CI: exit codes)"
-            % (_audit_cmd(), " " * len(_audit_cmd())))
+            "           %s [--require-calls] [--fail-on-rule-match]   (for CI: exit codes)\n"
+            "           %s --checks | --rules | --record"
+            % (_audit_cmd(), " " * len(_audit_cmd()), _audit_cmd()))
 
 def _print_ci_verdict(lines):
     """The verdict lines, pass or fail, on stderr, where a build log looks for them."""
@@ -4354,6 +4423,10 @@ def _parse_audit_args(args):
             # both. The one thing they may not do is share a stream, which is why the
             # writer below routes its human block to stderr when --json is also set.
             opts["share"] = True; i += 1
+        elif tok == "--checks":
+            opts["checks"] = True; i += 1
+        elif tok == "--rules":
+            opts["rules"] = True; i += 1
         elif tok == "--limit":
             if i + 1 >= len(args):
                 _die("--limit needs a number.")
@@ -4371,6 +4444,15 @@ def _parse_audit_args(args):
     # the reader typed last. Say so rather than pick one.
     if opts["all"] and opts["limit"] is not None:
         _die("--all and --limit ask for different things; pass one.")
+    # The two views of their own: each is a screen, not a filter on another one.
+    _view = [f for f in ("checks", "rules") if opts.get(f)]
+    _other = [f for f, k in (("--calls", "calls"), ("--json", "json"), ("--share", "share"),
+                             ("--require-calls", "require_calls"),
+                             ("--fail-on-rule-match", "fail_on_rule_match")) if opts.get(k)]
+    if len(_view) > 1:
+        _die("--checks and --rules are two screens; pass one.")
+    if _view and _other:
+        _die("--%s is a screen of its own; it does not take %s." % (_view[0], _other[0]))
     return opts
 
 
@@ -5469,11 +5551,24 @@ def _print_call_log(db_module, log, opts):
     # The offset of the NEWEST row shown: the page prints the newest rows, and a window that
     # began before a daylight-saving change would label every row on it with the wrong offset.
     _zone = _local_zone_phrase(log["rows"][0]["ts"] if log["rows"] else None)
-    _print_wrapped("%s across %s%s%s"
-                   % (_plural(log["totals"]["rows"], "call"),
-                      _plural(log["totals"]["distinct_tools"], "tool"),
-                      _since_phrase(log["window_start"]), " (%s)" % _zone if _zone else ""))
     _left_out = log.get("ours_left_out") or 0
+    # 🔴 ONE BASE: with ours left out of the page, the count line and
+    # its split are the READER'S calls, and ours are named once, after. It read "22 calls ...
+    # Of those, 15 ran with no objection" (5 of them ours) over "Your agents made 15": one
+    # number naming two sets. `_T` is the partition this header counts.
+    _theirs_t = log.get("theirs") if _left_out else None
+    _T = log["totals"]
+    if _theirs_t:
+        _T = dict(_theirs_t,
+                  observed=log["totals"].get("observed_excluding_ours", 0),
+                  refused=log["totals"].get("refused_excluding_ours", 0),
+                  halted=log["totals"].get("halted_excluding_ours", 0))
+    _print_wrapped("%s%s across %s%s%s"
+                   % ("Your agents made " if _theirs_t else "",
+                      _plural(_T["rows"], "call"),
+                      _plural(_T["distinct_tools"], "tool"),
+                      _since_phrase(_T["window_start"] if _theirs_t else log["window_start"]),
+                      " (%s)" % _zone if _zone else ""))
     # 🔴 THE TWO SCREENS PRINT THE SAME SENTENCE WITH DIFFERENT NUMBERS, AND THIS IS WHERE A
     # READER MEETS IT. The grouped view says "39 calls across 4 tools"; this one says "77
     # calls across 4 tools" over the same ledger, in the same words, on a screen the grouped
@@ -5521,15 +5616,15 @@ def _print_call_log(db_module, log, opts):
     # skipped a clean ledger because "77 ran with no objection and 0 tripped a policy" is a
     # line about us. An observation is not that: it is a write that ran and that we could not
     # size, and a ledger holding one is not clean in the sense that condition was protecting.
-    _ran_clean = log["totals"]["inventory"]
-    _tripped = log["totals"]["flagged"]
-    _unsized = log["totals"]["observed"]
+    _ran_clean = _T["inventory"]
+    _tripped = _T["flagged"]
+    _unsized = _T["observed"]
     # A fifth term for the same reason `_unsized` became the fourth: without it the equality
     # below is false on any ledger holding a REFUSED row, and the whole sentence vanishes.
-    _refused = log["totals"].get("refused", 0)
-    _halted = log["totals"].get("halted", 0)
+    _refused = _T.get("refused", 0)
+    _halted = _T.get("halted", 0)
     if (_tripped or _unsized or _refused or _halted) and \
-            _ran_clean + _tripped + _unsized + _refused + _halted == log["totals"]["rows"]:
+            _ran_clean + _tripped + _unsized + _refused + _halted == _T["rows"]:
         _parts = ["%d ran with no objection" % _ran_clean]
         if _tripped:
             _parts.append("%d tripped a policy" % _tripped)
@@ -5544,7 +5639,11 @@ def _print_call_log(db_module, log, opts):
         print("  Of those, %s."
               % (", ".join(_parts[:-1]) + " and " + _parts[-1] if len(_parts) > 1
                  else _parts[0]))
-    if _left_out:
+    if _left_out and _theirs_t:
+        # Ours, once, after the reader's own count: the grouped screen's words.
+        _print_wrapped("%s made %s more, left out here (--with-demo shows them)."
+                       % (OURS_PHRASE, f"{_left_out:,}"))
+    elif _left_out:
         # After the split, which is about every call above; this line is about the page.
         _print_wrapped("Your agents made %s; %s made %s, left out here (--with-demo "
                        "shows them)."
@@ -5987,13 +6086,106 @@ def execute_audit(args=None):
         execute_audit_record([a for a in args if a != "--record"])
         return
     _execute_audit_screen(args)
-    if not {"--json", "--share", "-h", "--help"} & set(args):
+    # Not under `--checks`: that screen is about AgentX's checks, not this ledger.
+    if not {"--json", "--share", "-h", "--help", "--checks"} & set(args):
         line = _record_footer()
         if line:
             print(_wrap(line, "  "))
 
 
+class _AuditSections:
+    """The audit screen's sections, each captured where today's code computes it and printed
+    at the end in the order a reader needs: the headline, NEEDS
+    A LOOK, the tools, then context, the coverage limit, one next command and "More".
+
+    🔴 WHY STDOUT IS SWITCHED RATHER THAN THE CODE MOVED. The screen's sections share dozens
+    of locals and were ordered by what each one computes for the next; moving the blocks
+    would re-derive those dependencies by hand across ~1,800 lines. Computing in the old
+    order and PRINTING in the new one changes only where each line lands. `to(name)` sends
+    what follows to that section; `emit()` restores stdout and prints the sections in
+    `ORDER`; `close()` (the wrapper's `finally`) restores stdout and prints whatever was not
+    emitted yet, so an exception mid-screen still shows what came before it."""
+
+    ORDER = ("top", "headline", "look", "novelty", "tools", "context", "coverage", "next",
+             "more")
+
+    def __init__(self):
+        self._real = None
+        self._text = {}
+        self._name = None
+        self._buf = None
+
+    def to(self, name):
+        import io as _io
+        self._flush()
+        if self._real is None:
+            self._real = sys.stdout
+        self._name, self._buf = name, _io.StringIO()
+        sys.stdout = self._buf
+
+    def _flush(self):
+        if self._buf is not None:
+            self._text[self._name] = self._text.get(self._name, "") + self._buf.getvalue()
+            self._buf = None
+
+    def emit(self, look_header=False):
+        """Restore stdout and print every section in ORDER. `look_header` puts the NEEDS A
+        LOOK title over that section when it holds anything."""
+        self._flush()
+        if self._real is not None:
+            sys.stdout = self._real
+        self._name = None
+        # One blank line between sections and none after the last, whatever blank lines the
+        # code that printed a section put at its edges (it was written for the old order).
+        bodies = []
+        for name in self.ORDER:
+            body = self._text.pop(name, "").strip("\n")
+            if not body.strip():
+                continue
+            if name == "headline":
+                # A few lines about one count, written by code that ended its block with a
+                # blank line before the next sentence about the same count joined it.
+                body = "\n".join(ln for ln in body.split("\n") if ln.strip())
+            if name == "look" and look_header:
+                body = "  NEEDS A LOOK\n" + body
+            bodies.append(body)
+        # A section not in ORDER is never lost (the screen drops the ones it means to).
+        bodies += [b.strip("\n") for b in self._text.values() if b.strip()]
+        self._text = {}
+        if bodies:
+            sys.stdout.write("\n\n".join(bodies) + "\n")
+
+    def drop(self, name):
+        """Forget a section (`rules` on the default screen: `--rules` prints it). Call it after
+        switching away; the section being written to is left alone."""
+        if name != self._name:
+            self._text.pop(name, None)
+
+    def only(self, *names):
+        """Keep just these sections (the `--rules` view)."""
+        self._flush()
+        if self._name is not None:
+            self.to(self._name)
+        self._text = {k: v for k, v in self._text.items() if k in names}
+
+    def close(self):
+        if self._real is None:
+            return
+        if sys.stdout is not self._real or self._text or self._buf is not None:
+            self.emit()
+        self._real = None
+
+
 def _execute_audit_screen(args=None):
+    """`agentx audit`'s screen (see `_audit_screen_body`), with stdout always given back."""
+    sections = _AuditSections()
+    try:
+        return _audit_screen_body(args, sections)
+    finally:
+        sections.close()
+
+
+def _audit_screen_body(args, sections):
     """`agentx audit` — what your agent actually DID. P-92.
 
     The sibling of `agentx insights`, and deliberately a different question. `insights` says
@@ -6014,6 +6206,15 @@ def _execute_audit_screen(args=None):
                      ledger_empty_reason)
 
     opts = _parse_audit_args(args or [])
+
+    # `--checks`: what the built-in checks watch for. About AgentX, not the ledger, so it
+    # prints the same on an empty one and reads nothing.
+    if opts.get("checks"):
+        print("\n\U0001f50e WHAT THE BUILT-IN CHECKS WATCH FOR")
+        print("=" * 75)
+        _print_builtin_checks(rule=False)
+        print("=" * 75)
+        return
 
     # 🔴 RESOLVED HERE, BEFORE THE SCREEN PRINTS ANYTHING, NOT AT THE POINT OF USE.
     # _resolve_enforcement() is not a pure read: on an unrecognised posture value, or on the
@@ -6157,12 +6358,31 @@ def _execute_audit_screen(args=None):
             sys.exit(_ci_code)
         return
 
-    print("\n\U0001f50e WHAT YOUR AGENT DID                    (local to this ledger)")
+    if opts.get("rules"):
+        # A short title: the sections under it name themselves ("RULES YOU COULD ADD, from
+        # what your agent actually did", "YOUR RULES").
+        print("\n\U0001f50e RULES" + " " * 34 + "(local to this ledger)")
+    else:
+        print("\n\U0001f50e WHAT YOUR AGENT DID                    (local to this ledger)")
     print("=" * 75)
 
     # Through the same bound as every other view, so `--limit` / `--all` mean something here
     # too. They were parsed and then ignored on this path.
     inventory = get_call_inventory(limit=_effective_limit(opts, _DEFAULT_TOOL_ROWS))
+
+    if opts.get("rules") and inventory["readable"] and not inventory["total_calls"]:
+        # Rules are proposed from calls that tripped nothing; with none on record there is
+        # nothing to propose. The reader's own rules still show.
+        print("  No rule to propose yet: rules come from calls that tripped nothing, and")
+        print("  none is on record.")
+        if _active_rules_lines():
+            print("")
+            try:
+                _print_your_rules_table(db_module, db_module.get_rule_match_summary())
+            except Exception:
+                pass
+        print("=" * 75)
+        return
 
     # 🔴 UNREADABLE IS NOT EMPTY. Same rule as the block screen next door, and the same
     # reason: telling a developer with a locked ledger that their agent did nothing is a
@@ -6516,6 +6736,28 @@ def _execute_audit_screen(args=None):
             sys.exit(_ci_code)
         return
 
+    # 🔴 ONE COUNT BASE: THE READER'S OWN CALLS. The
+    # screen said "Your agents made 15", then "The 15 calls that tripped nothing" (10 of theirs
+    # and 5 of our demo's), then "5 of your 10 calls": one number naming two sets, and three
+    # bases on one page. Once the reader has ANY call of their own (the condition `--calls` runs:
+    # every row minus ours), our demo and example rows leave the list (`include_ours=False`) and
+    # every count below is read from `_their_view`, which carries only the reader's share of each
+    # ledger-wide count. Our rows are said once, in the headline, with `--with-demo`. A ledger
+    # holding only ours keeps them, or the first screen of the ladder would be empty. (The first
+    # cut required a call of theirs that tripped nothing, so a reader whose every call was
+    # stopped got our demo's table on this screen and a theirs-only `--calls`: code review.)
+    _totals_all = inventory.get("totals") or {}
+    _ours_left_out = 0
+    if (not opts.get("with_demo") and (_totals_all.get("ours") or 0)
+            and (_totals_all.get("rows") or 0) > (_totals_all.get("ours") or 0)):
+        _theirs_inv = get_call_inventory(limit=_effective_limit(opts, _DEFAULT_TOOL_ROWS),
+                                         include_ours=False)
+        if _theirs_inv["readable"]:
+            _ours_left_out = int(_totals_all["ours"])
+            inventory = _their_view(_theirs_inv)
+
+    # From here every line goes to a named section, printed in the reader's order at the end.
+    sections.to("top")
     # Disclosed BEFORE the numbers, because it changes what they mean. A reader who sees
     # "412 calls" and then learns the ledger was trimmed has already formed the wrong idea.
     if not inventory["covers_all"]:
@@ -6549,7 +6791,10 @@ def _execute_audit_screen(args=None):
     # build machine that keeps its workspace between runs would eat "NEW SINCE YOU LAST
     # LOOKED" and the developer's next audit would print nothing. Ported from the TS door,
     # which missed it on the first cut of its own CI flag.
-    novelty = None if _is_ci_run(opts) else _print_novelty(db_module)
+    sections.to("novelty")
+    # Not under `--rules` either: that view shows none of it, and printing advances the mark.
+    novelty = None if (_is_ci_run(opts) or opts.get("rules")) else _print_novelty(db_module)
+    sections.to("headline")
 
     # 🔴 THE HEADER NAMES WHAT IT COUNTED. This inventory is `WHERE status IS 'ALLOWED'`, so a
     # tool whose every call tripped a policy is absent from both numbers -- the screen said
@@ -6576,11 +6821,29 @@ def _execute_audit_screen(args=None):
     _rows_all = _all.get("rows") or 0
     _ours_all = _all.get("ours") or 0
     _zone = _local_zone_phrase()     # now's offset: the window's start may predate a DST change
-    _print_wrapped("%s across %s%s%s."
-                   % (_plural(max(_rows_all, inventory["total_calls"]), "call"),
-                      _plural(_all.get("distinct_tools") or inventory["distinct_tools"], "tool"),
-                      _since_phrase(_all.get("window_start") or inventory["window_start"]),
-                      " (%s)" % _zone if _zone else ""))
+    if _ours_left_out:
+        # The reader's own calls, every status, and our demo's said once, apart. `_rows_all`
+        # becomes theirs, so the table caption below compares like with like.
+        _rows_all = max(0, _rows_all - _ours_left_out)
+        _ours_all = 0
+        _print_wrapped("Your agents made %s across %s%s%s%s."
+                       % (_plural(_rows_all, "call"),
+                          _plural(inventory.get("distinct_tools_theirs") or
+                                  inventory["distinct_tools"], "tool"),
+                          _since_phrase(inventory.get("window_start_theirs")
+                                        or inventory["window_start"]),
+                          " (%s)" % _zone if _zone else "",
+                          "; %s tripped a policy" % f"{inventory['flagged_total']:,}"
+                          if inventory["flagged_total"] else ""))
+        _print_wrapped("%s made %s more, left out here (--with-demo shows them)."
+                       % (OURS_PHRASE, f"{_ours_left_out:,}"))
+    else:
+        _print_wrapped("%s across %s%s%s."
+                       % (_plural(max(_rows_all, inventory["total_calls"]), "call"),
+                          _plural(_all.get("distinct_tools") or inventory["distinct_tools"],
+                                  "tool"),
+                          _since_phrase(_all.get("window_start") or inventory["window_start"]),
+                          " (%s)" % _zone if _zone else ""))
     # Whose calls, only when some of OURS are in the table below: when the demo's only rows
     # tripped a policy, the tripped-calls section attributes them and this would say it twice.
     _opener_named_ours = bool((inventory.get("inventory_from_demo") or 0)
@@ -6602,8 +6865,13 @@ def _execute_audit_screen(args=None):
               % ("It" if _rows_all == 1 else "All %s" % f"{_rows_all:,}", OURS_PHRASE))
         _opener_named_ours = True
         _said_table_is_ours = True
-    elif inventory["flagged_total"] and _rows_all > inventory["total_calls"]:
+    elif (not _ours_left_out and inventory["flagged_total"]
+          and _rows_all > inventory["total_calls"]):
         print("  %s tripped a policy." % f"{inventory['flagged_total']:,}")
+    # Whether a line above has given the tripped count. NEEDS A LOOK opens right under it now,
+    # so its own count line repeats only to add whose they were (some were ours).
+    _headline_said_tripped = bool(inventory["flagged_total"] and (
+        _ours_left_out or _opener_named_ours or _rows_all > inventory["total_calls"]))
     # 🔴 DIRECTLY UNDER THE COUNT BECAUSE IT QUALIFIES IT, and it is the one line on this
     # screen that reports something we did NOT decide. "Tripped nothing" is true of these
     # rows and invites exactly one wrong reading: that nothing among them was large. A real
@@ -6672,11 +6940,22 @@ def _execute_audit_screen(args=None):
                 print("  Put agentx-mcp in front of your own server, and its calls land")
                 print("  here beside these.")
             else:
-                print("  Wrap one of your tools and its calls land here beside these.")
+                # Names the folder: `agentx audit` run elsewhere than the agent showed only our
+                # demo and read as "my calls were not recorded".
+                # `agentx run` records MCP tool calls only, so it is offered for those: said of
+                # every agent, it sent one whose tools are its own code to a run that records
+                # nothing.
+                print(_wrap("This is the record in %s. Wrap one of your tools, and its calls "
+                            "land here beside these. If your agent's tools come from MCP "
+                            "servers, agentx run records them with no code change."
+                            % _record_folder(), "  ", width=75))
     # After the count and whose calls those are, before the table, as on the TypeScript screen.
     # The confirmed line is Python only for now: the TypeScript SDK records no confirmed row yet.
+    # Under NEEDS A LOOK now: a write nobody read back is a thing to check.
+    sections.to("look")
     _print_read_backs_confirmed()
     _print_unconfirmed_calls()
+    sections.to("headline")
     _totals = inventory.get("totals") or {}
     # Printed UNDER the table now (founder decision: a two-line opener), beside the tools it
     # describes; `_print_size_split()` is called after the table's legends.
@@ -6704,51 +6983,17 @@ def _execute_audit_screen(args=None):
         # demo footnote a few lines down, which already names their number, so it is not
         # printed twice. `test_the_screen_line_sums_to_its_header` drives a mixed ledger
         # through this exact rendering and sums the terms and the footnote against the header.
-        _split = _totals.get("reversibility") or {}
-        _unlabelled = _totals.get("reversibility_unlabelled") or 0
-        # Not for a Claude Code reader when not one call could be sized: a command line never
-        # states its own size, so the line read "0, 0, 0, N could not tell" (walk). A record with
-        # one sized call, or with any other door's calls, keeps the whole line.
-        _sized = sum(_split.get(_v, 0) for _v in _REVERSIBILITY_LABELS if _v != _REV_UNKNOWN)
-        _nothing_sized = _claude_code_only() and not _sized and not _unlabelled
-        if _totals.get("reversibility_readable") and (sum(_split.values()) + _unlabelled) \
-                and not _nothing_sized:
-            # Keyed off the four constants and `_LABEL_WORDS`, never off literals: the words used to
-            # be spelled here and again on the insights screen, and the two spellings drifted.
-            _terms = ["%s %s" % (f"{_split.get(_value, 0):,}", _label_word(_value))
-                      for _value in _REVERSIBILITY_LABELS]
-            if _unlabelled:
-                _terms.append("%s recorded before this label existed"
-                              % f"{_totals['reversibility_unlabelled']:,}")
-            # Packed a whole TERM at a time, never word-wrapped: `_wrap` broke the line
-            # between a number and its words ("... could not tell, 2 / recorded before this
-            # label existed"), which the founder's walk read as a stranded digit. Same 75
-            # fence as every other line on this screen.
-            # A continuation line starts under the first term, one column past the lead
-            # ("  Of those:" or "  Of your N:"), which is why the indent is the lead's length
-            # and not a number; the founder's MCP walk once showed it one column further right.
-            _pieces = [t + ("," if i < len(_terms) - 1 else ".") for i, t in enumerate(_terms)]
-            # Under the table the line needs its own subject, so it names the population on a
-            # line of its own and the terms follow, packed under it.
-            _theirs = max(0, int(inventory["total_calls"]) - int(from_demo))
-            _print_wrapped("Your agents' %s that tripped nothing, by what each could change:"
-                           % _plural(_theirs, "call"))
-            _lead = "   "
-            _line = _lead
-            for _p in _pieces:
-                if len(_line) + 1 + len(_p) > 75 and _line != _lead:
-                    print(_line)
-                    _line = _lead
-                _line += " " + _p
-            print(_line)
+        # 🔴 THE FOUR-WAY SPLIT ("5 read-only, 0 scoped, 0 whole-table, 5 not classified") IS
+        # NO LONGER PRINTED HERE: the screen keeps only the parts that need action.
+        # It stays in `--json` (`totals.reversibility`) and on the per-call screen; what
+        # remains is the two lines a reader can act on, under NEEDS A LOOK.
         if _totals.get("unsized_readable") and _totals.get("unsized_writes"):
-            # Says where they sit: among the calls the line above split (on every ledger
-            # measured they are in its "not classified", but the two columns are separate, so
-            # the population is named rather than a term).
+            # Counted over the reader's calls that tripped nothing (the table's population).
             _theirs = max(0, int(inventory["total_calls"]) - int(from_demo))
-            _print_wrapped("%s of those %s %s we could not size: a condition picks the rows, "
-                           "and nothing in the statement caps how many match."
-                           % (f"{_totals['unsized_writes']:,}", f"{_theirs:,}",
+            _print_wrapped("%s of your %s that tripped nothing %s we could not size: a "
+                           "condition picks the rows, and nothing in the statement caps how "
+                           "many match."
+                           % (f"{_totals['unsized_writes']:,}", _plural(_theirs, "call"),
                               "is a write" if _totals["unsized_writes"] == 1 else "are writes"))
         # The paid door's own answer on the same question, and a SEPARATE sentence from the one
         # above on purpose.
@@ -6810,22 +7055,17 @@ def _execute_audit_screen(args=None):
     # the difference. That is the P-96 defect exactly. Printed after the sentence that says
     # which rows are ours, and naming the population in its own words as well, so the two
     # numbers are reconcilable by reading rather than by subtraction.
-    _print_concentration(novelty)
+    # "Busiest tool: X ran 5 of your 10 calls" is no longer printed: the
+    # table below is sorted busiest first and says the same thing over the same population.
     hidden = inventory["distinct_tools"] - len(inventory["tools"])
-    if hidden > 0:
-        # Names the flag, like the per-call screen does. `--all` only started working on
-        # THIS path in the change that added it, and a screen that trims without saying how
-        # to stop trimming leaves the reader assuming the rest is unreachable.
-        print("  (showing the busiest %d; %d more not listed: use --all)"
-              % (len(inventory["tools"]), hidden))
     print("")
-    # The wrapped MCP server's whole menu against what was called. Before the table,
-    # because the table is what the agent DID and this is what it COULD have done; a reader
-    # who sees "4 tools" in the table and only then learns there were 23 has already formed
-    # the wrong idea. Prints nothing on a ledger with no roster (see _roster_lines).
+    # The wrapped MCP server's whole menu against what was called, the keys and the sites:
+    # context, after the table now (the approved order puts what the agent DID first).
+    sections.to("context")
     _print_roster(db_module)
     _print_held_keys(db_module)
     _print_destinations(db_module)
+    sections.to("tools")
     # 🔴 THE AGENT IS SHOWN ONLY WHEN IT DISCRIMINATES. On the common single-agent ledger
     # every row would carry the same name, which is a column of one repeated fact on the
     # screen a new user reads first. Counted across the tools ACTUALLY SHOWN rather than
@@ -6856,16 +7096,66 @@ def _execute_audit_screen(args=None):
     # The table's own population, named over it: CALLS counts the calls that tripped nothing,
     # which the opener no longer states on a line of its own. Only when that differs from the
     # opener's total. No command here: the screen already names `--calls` further down, once.
+    # Every call of the reader's tripped a policy (ours left out): the table would be a header
+    # over no row, so one sentence stands in and the table's lines go to a section never printed.
+    _no_table = bool(_ours_left_out and not inventory["total_calls"])
+    if _no_table:
+        # No `--calls` pointer: NEEDS A LOOK names it for these calls (one pointer per screen).
+        # Only when it is true: a call refused (no verdict), halted, or an unsized write also
+        # leaves the list empty, and none of those tripped a policy (scoped review: it printed
+        # under "Nothing your agent did tripped a policy.").
+        if int(inventory["flagged_total"] or 0) >= _rows_all:
+            print("  Every call your agents made tripped a policy, so no tool is listed here.")
+        else:
+            print("  No tool is listed here: what became of your agents' calls is above.")
+        sections.to("_unprinted")
     if _rows_all > inventory["total_calls"]:
         # The pointer rides here only when no section below will name `--calls` (they print
         # for calls that tripped a policy or did not run); a ledger of clean calls plus unsized
         # writes otherwise lost its only one (review round 1).
         _below_names_calls = bool(inventory["flagged_total"] or _all.get("refused_excluding_ours")
                                   or _all.get("halted_excluding_ours"))
-        print("  The %s that tripped nothing, by tool%s"
-              % (_plural(inventory["total_calls"], "call"),
-                 ":" if _below_names_calls else " (each call: %s --calls):" % _audit_cmd()))
-    print("  " + _AUDIT_COLS % ("TOOL", "CALLS", "SURFACE", "ARGUMENTS"))
+        # With our rows in (`--with-demo`, or a mixed ledger), the caption says whose they are:
+        # "Your agents made 15" over "The 15 calls that tripped nothing" (10 theirs, 5 ours)
+        # read as one set.
+        _split = ""
+        if not _ours_left_out and 0 < from_demo < inventory["total_calls"]:
+            _split = " (%s yours, %s from %s)" % (
+                f"{inventory['total_calls'] - from_demo:,}", f"{from_demo:,}", OURS_PHRASE)
+        _print_wrapped("%s %s that tripped nothing%s, by tool%s"
+                       % ("Your" if _ours_left_out else "The",
+                          _plural(inventory["total_calls"], "call"), _split,
+                          ":" if _below_names_calls
+                          else " (each call: %s --calls):" % _audit_cmd()))
+    # TOOL grows to the longest name on this page (up to 32, room for a `*`), taking the room
+    # from ARGUMENTS: an MCP tool's name (`mcp__crm__make_ticket`, 21) was cut to
+    # "mcp__crm__make_ti..." in the 20-wide column. A page of short names keeps `_AUDIT_COLS`
+    # exactly, the layout the demo's example table shares.
+    _tool_w = max(20, min(32, max([len(r["tool"] or "") + 1 for r in inventory["tools"]] or [20])))
+    # ...but never so far that the widening pushes a row past 75. The width is MEASURED, not
+    # estimated: each candidate is tried with the same `_fit_names` call the rows print, in
+    # the same format string, and the widest width at which no row gets longer than
+    # max(75, its length at 20) wins. Two estimates failed here before: counting only the
+    # first argument name missed `_fit_names`' " +N more" (an 83-column row, scoped review).
+    # A row already past 75 at 20 (one name longer than the budget, kept whole) is not
+    # this widening's doing, and it may not get any worse either.
+    def _audit_cols(w):
+        return "%%-%ds  %%6s  %%-13s %%s" % w
+
+    def _args_w(w):
+        # The ARGUMENTS budget is what the fixed cells leave of 75 at TOOL width `w`.
+        return 75 - len("  " + _audit_cols(w) % ("", "", "", ""))
+
+    def _row_len(r, w):
+        # TOOL, CALLS and SURFACE are padded to their widths, so the row's length at `w`
+        # is the format with those cells empty plus the ARGUMENTS text it will print.
+        return len("  " + _audit_cols(w) % ("", "", "", _fit_names(r["arg_names"], _args_w(w))))
+
+    _tool_w = next((w for w in range(_tool_w, 20, -1)
+                    if all(_row_len(r, w) <= max(75, _row_len(r, 20))
+                           for r in inventory["tools"])), 20)
+    _cols = _audit_cols(_tool_w)
+    print("  " + _cols % ("TOOL", "CALLS", "SURFACE", "ARGUMENTS"))
     print("  " + "-" * 71)
     _rule_matches = db_module.get_rule_match_summary()
     # Whether the header has ALREADY said every row is ours (the all-ours branch of the demo
@@ -6899,7 +7189,8 @@ def _execute_audit_screen(args=None):
         # 🔴 THE BUDGET IS DERIVED FROM THE ROW, NOT PICKED. The format below puts this column
         # at 46 ("  " + 20 + "  " + 6 + "  " + 13 + " "), so a 30-char budget yields 76-column
         # rows against the 75 fence this screen keeps to -- measured on the PR's own example.
-        # 75 - 46 = 29. It costs one argument name on a wide row, which is cheaper than a
+        # 75 - 46 = 29 at a TOOL width of 20; `_args_w` derives it from the format for any
+        # width. It costs one argument name on a wide row, which is cheaper than a
         # wrapped line: wrapping destroys the alignment these format strings exist for.
         #
         # ⚠️ 27 DOES NOT ACTUALLY HOLD THE FENCE, AND SAYING IT DID WAS THE THIRD VERSION OF
@@ -6916,7 +7207,7 @@ def _execute_audit_screen(args=None):
         # a formula, so it is written as one
         # the ceiling landed. Bounded and stated beats unbounded, and both beat a comment
         # claiming a fence it does not enforce.
-        names = _fit_names(row["arg_names"], 75 - 46)
+        names = _fit_names(row["arg_names"], _args_w(_tool_w))
         # ⚠️ THIS COMMENT USED TO READ "Ellipsis on BOTH" and described the line above it as it
         # was BEFORE the fix two comments up. The names column no longer clips at all: it drops
         # whole names and says "+N more". Only the class list is still ellipsised, and for the
@@ -6932,9 +7223,9 @@ def _execute_audit_screen(args=None):
         # clipped the glyph off any our-agent tool of 20+ characters (`execute_database_query`
         # in the shipped examples) while the legend below still explained it (scoped review).
         _mark = "*" if _row_all_ours and not _header_said_all_ours else ""
-        _tool_cell = _fit(row["tool"], 20 - len(_mark)) + _mark
+        _tool_cell = _fit(row["tool"], _tool_w - len(_mark)) + _mark
         _marked_ours = _marked_ours or bool(_mark)
-        print("  " + _AUDIT_COLS
+        print("  " + _cols
               % (_tool_cell, f"{row['calls']:,}", _fit(classes, 13), names))
         # The magnitude and the flag count are the two facts most likely to be the reason a
         # reader keeps reading, so they get their own line rather than a cramped column.
@@ -7023,7 +7314,13 @@ def _execute_audit_screen(args=None):
             # ("1 yours, 1 from AgentX's own demo or examples") ran to 77 columns on the
             # founder's walk of this branch, and the population's one name is not shortened
             # to fit a row.
-            print(_wrap("; ".join(detail), "  %-20s          " % "", width=75))
+            print(_wrap("; ".join(detail), "  %-*s          " % (_tool_w, ""), width=75))
+    if hidden > 0:
+        # Names the flag, like the per-call screen does: a screen that trims without saying
+        # how to stop trimming leaves the reader assuming the rest is unreachable. Under the
+        # table now, where the rows it qualifies end.
+        print("  (showing the busiest %d; %d more not listed: use --all)"
+              % (len(inventory["tools"]), hidden))
     print("")
     if _marked_ours:
         # The same legend `--calls` prints for the same glyph, gated on the glyph being on
@@ -7042,7 +7339,10 @@ def _execute_audit_screen(args=None):
         # the reader's other option is to conclude the row is broken.
         print("  %s" % _SURFACE_DASH_MEANING)
         print("")
-    # The size split, under the table it describes; a blank line after it only if it printed.
+    # What is left of the size split (writes we could not size, writes waiting for a verdict)
+    # needs a look; a blank line after it only if it printed.
+    sections.to("look")
+    sections.drop("_unprinted")
     import contextlib as _ctx
     import io as _io
     _size_buf = _io.StringIO()
@@ -7137,8 +7437,15 @@ def _execute_audit_screen(args=None):
         pass
     # WHICH MODEL EACH AGENT RAN ON, and what its calls returned (success or error): silent until
     # a call names a model or a result was recorded. A fault costs this section only.
+    sections.to("context")
     try:
         _print_models_and_results(db_module, bool(opts.get("with_demo")))
+    except Exception:
+        pass
+    # EACH TURN (one request, its calls, what the record holds for it): silent until a call
+    # belongs to one. A fault costs this section only.
+    try:
+        _print_turns(db_module, bool(opts.get("with_demo")))
     except Exception:
         pass
     # 🔴 PROPOSED RULES BELONG ON *THIS* SCREEN, AND A FOUNDER WALK IS WHAT PROVED IT. They
@@ -7147,6 +7454,9 @@ def _execute_audit_screen(args=None):
     # no suggestion at all. That is precisely the user this feature exists for: the whole
     # point of reading calls that were ALLOWED is that it works when nothing was blocked.
     # Reachable only in the state it was designed to be useless in.
+    # ⚠️ AND NOW BEHIND `--rules`: the default screen names the flag on
+    # its "More:" line, so the audit-first reader above still reaches them in one command.
+    sections.to("rules")
     try:
         # 🔴 NUMBERED, NOT RAW FROM THE HARVESTER, SO `adopt <#>` RECOGNISES THEM. This screen
         # rendered the proposals unnumbered once, which left a reader looking at four things
@@ -7245,6 +7555,12 @@ def _execute_audit_screen(args=None):
                 _keyless_here = False
             if _keyless_here:
                 print(_wrap("Once added, %s." % _rule_armed_clause(here_only=True), "  "))
+                # What a reader then SEES, which "matched and recorded" did not say (a stranger's
+                # read: "they can't tell what adopting would change"). Both screens are real:
+                # the YOUR RULES table and the `ran^` mark on the per-call screen.
+                print(_wrap("You then see its matches under YOUR RULES on %s, and each "
+                            "matching call marked ran^ on %s --calls."
+                            % (_audit_cmd(), _audit_cmd()), "  ", width=75))
         print("")
     # 🔴 A WITHHELD PROPOSAL IS SAID, IN THE PROPOSAL'S PLACE. The harvester no longer proposes
     # a rule for a tool whose row carries nothing a rule could key on (no recorded magnitude,
@@ -7262,6 +7578,8 @@ def _execute_audit_screen(args=None):
         print(_wrap("No rule proposed yet: %s to %s, nothing in %s a rule could key on."
                     % (_plural(_w["count"], "call"), _w["target_action"],
                        "it" if _w["count"] == 1 else "them"), "  ", width=75))
+    if len(_withheld) > 3:
+        print("  The same for %s." % _plural(len(_withheld) - 3, "more tool"))
     if _withheld:
         print("")
     # OUTSIDE `if _proposals`, and on BOTH doors. The MCP arm printed "None of these are
@@ -7271,7 +7589,12 @@ def _execute_audit_screen(args=None):
     if _armed_lines:
         # The table, not the list: RULE · TOOL · MATCHES, one number in one place. Policy
         # (built-in) counts stay on `insights`, where blocks live; this table is only the
-        # rules the developer wrote.
+        # rules the developer wrote. On the default screen too (context), since these are
+        # the reader's own rules and their matches.
+        sections.to("context")
+        _print_your_rules_table(db_module, _rule_matches)
+        print("")
+        sections.to("rules")
         _print_your_rules_table(db_module, _rule_matches)
         print("")
     # 🔴 FROM THE LEDGER, NEVER FROM THE `tools` LIST. Summing the list was the same
@@ -7283,7 +7606,9 @@ def _execute_audit_screen(args=None):
     # A rule between the table and the sentences about it. The founder's ask, and the same
     # device `agentx status` already uses: on a screen this tall the eye needs somewhere to
     # stop, and the paragraphs below are about the table rather than more of it.
-    print("  " + "─" * 71)
+    # ⚠️ THE RULE LINE WENT WITH THE REORDER: this block opens NEEDS A LOOK now, above the
+    # table, under its own title.
+    sections.to("look")
     flagged = inventory["flagged_total"]
     would_block = inventory["would_block_total"]
     # One "Call by call" pointer per screen (the rule stated at its print site below): the
@@ -7299,9 +7624,12 @@ def _execute_audit_screen(args=None):
         # first line, through the same phrase every other attribution on this screen uses,
         # and the trailing note is gone: one fact, one place.
         _ours = int(inventory.get("flagged_from_demo") or 0)
-        print(_wrap("%s tripped a policy%s."
-                    % (_plural(flagged, "call"), _ownership_clause(flagged, _ours)),
-                    "  ", width=75))
+        # Not when the headline already said it and there is no attribution to add: "5
+        # tripped a policy" twice, two lines apart, once NEEDS A LOOK moved under it.
+        if not (_headline_said_tripped and not _ours):
+            print(_wrap("%s tripped a policy%s."
+                        % (_plural(flagged, "call"), _ownership_clause(flagged, _ours)),
+                        "  ", width=75))
         # 🔴 NOT `flagged - would_block`. `flagged_total` counts every row that is not
         # inventory, which INCLUDES the status-less legacy rows this same reader already
         # counts separately (unclassified_total, and viewable_total exists because "not
@@ -7362,21 +7690,27 @@ def _execute_audit_screen(args=None):
         # wrapped parenthetical. Each is its own sentence, wrapped on its own. The
         # all-stopped ledger used to have no sentence at all, "2 calls tripped a policy."
         # and then the pointer, while the other ledgers said what became of theirs.
+        # The count line these hang off is up in the headline when it was said there, so each
+        # line carries its own noun ("2 calls were stopped"): "2 were stopped" under the NEEDS
+        # A LOOK title had nothing to refer to.
+        _count = ((lambda n: _plural(n, "call")) if (_headline_said_tripped and not _ours)
+                  else (lambda n: "%d" % n))
         if stopped:
-            print(_wrap("%d %s stopped %s." % (stopped, _was(stopped), _stopped_how),
+            print(_wrap("%s %s stopped %s." % (_count(stopped), _was(stopped), _stopped_how),
                         "  ", width=75))
         if would_block:
-            print(_wrap("%d ran %s." % (would_block, _ran_why), "  ", width=75))
+            print(_wrap("%s ran %s." % (_count(would_block), _ran_why), "  ", width=75))
         if held:
             # The TS SDK's words for the same rows (wrap.ts).
-            print(_wrap("%d %s held for a person and not approved." % (held, _was(held)),
+            print(_wrap("%s %s held for a person and not approved." % (_count(held), _was(held)),
                         "  ", width=75))
         if older:
             # Said rather than folded into either number: these rows carry no status, so
             # neither "stopped" nor "recorded" is true of them, and no per-call view can
             # show them. "The other" only when there IS another -- on a ledger that is
             # entirely legacy rows it would be describing the whole count.
-            lead = "The other %d" % older if (stopped or would_block or held) else "%d" % older
+            lead = ("The other %d" % older if (stopped or would_block or held)
+                    else _count(older))
             print("  %s %s from a ledger older than this version, so there is"
                   % (lead, "are" if older != 1 else "is"))
             print("  nothing left to show about them.")
@@ -7393,8 +7727,11 @@ def _execute_audit_screen(args=None):
             _pointed_calls = True
     else:
         # The clean-ledger arm, recast the same way: their agent is the subject, and there is
-        # no "above was blocked" half to drop because nothing was flagged at all.
+        # no "above was blocked" half to drop because nothing was flagged at all. Under the
+        # headline: it is the headline's answer, not a thing that needs a look.
+        sections.to("headline")
         print("  Nothing your agent did tripped a policy.")
+        sections.to("look")
     # Not a policy trip, so outside both arms: a call that could not get a verdict did not
     # run, whatever else the ledger holds. TS's words (wrap.ts), and the per-call screen lists
     # them with their reason.
@@ -7519,16 +7856,8 @@ def _execute_audit_screen(args=None):
         elif _tools:
             print("      On %s." % _fit_names(_tools, 40))
         print("      Listed as \"%s\":  %s --calls --all" % (_ran_label, _audit_cmd()))
-        # 🔴 ONLY TO A READER WHO IS WATCHING NOW, the quiet form's gate below. These rows are
-        # history: a reader who watched last week and enforces today still has them, and was
-        # told to start enforcing. The MCP door cannot see mcp.json, so it keeps the command
-        # under the same conditional lead-in the quiet form and insights use.
-        if _ambient_posture == "audit" or MCP_ENTRY:
-            print("")
-            if MCP_ENTRY:
-                print("      If this server should block calls, not just record them, add")
-                print("      this to its entry in mcp.json:")
-            _print_enforce_command()
+        # The enforce command that used to follow here is the screen's one next command now,
+        # printed at the end under the same gate (a reader watching now, or the MCP door).
         # ⚠️ THE TRAILING `print("")` WENT WITH THE SENTENCE IT WAS SEPARATING. It sat here to
         # put a gap between the command and the two lines below it; those lines are gone, so
         # it became a stray blank before the next section. A separator outliving the thing it
@@ -7574,19 +7903,72 @@ def _execute_audit_screen(args=None):
         # The block is now: what happened, the evidence, the command. Nothing else.
         pass
 
+    sections.to("context")
     _print_server_events(db_module)
 
-    # 🔴 WHAT WE WATCH FOR, STATED SO THE READER CAN DO THE JOIN THEMSELVES.
-    #
-    # This is the sentence the screen exists for. An agent that never trips a policy gets a
-    # list of its own activity and no reason to care; put our coverage next to it and the
-    # reader is the one who notices that `refund_customer` is not on our side of the page.
-    #
-    # ⚠️ IT DELIBERATELY MAKES NO CLAIM ABOUT *THEIR* TOOLS. Deciding that `refund_customer`
-    # means money, and saying so, would be us guessing about their code on the strength of a
-    # name -- and a confident wrong guess here costs more trust than saying nothing. We state
-    # what we watch for, they hold it against a list of what they actually ran. Both halves
-    # are facts, and the useful thought happens in the reader.
+    # The built-in checks list is `agentx audit --checks` now (ten lines,
+    # the same on every run); the screen's "More:" line points there.
+    sections.to("coverage")
+    _print_coverage_section()
+
+    # --- ONE NEXT COMMAND: THE READER'S OWN, TO BLOCK ----------------------------------
+    # Printed once, at the end. It used to print in two
+    # places: beside the calls that ran while watching, and down here when none had. The rules
+    # both places kept are kept here:
+    # - THEIRS, NOT OURS: our demo's scripted DROP TABLE is a WOULD_BLOCK, so only the
+    #   reader's own would-blocks count as evidence (`_their_would_blocks`).
+    # - NOT WHEN THE TABLE IS ENTIRELY OURS and nothing of theirs ran while watching: their
+    #   next step is getting their agent into the ledger, and enforce is the step that
+    #   guarantees they never see a call of their own recorded.
+    # - NOT TO A READER WHO IS ALREADY ENFORCING: `_ambient_posture` (the resolver, never a raw
+    #   env read; it knows AGENTX_POSTURE and the rung).
+    # - ON THE MCP DOOR THE POSTURE IS UNKNOWN (it lives in mcp.json), and unknown gets the
+    #   route, with a lead-in that claims nothing about their config.
+    sections.to("next")
+    _shell_is_audit = _ambient_posture == "audit"
+    all_ours = from_demo and from_demo >= inventory["total_calls"]
+    if (their_would_blocks or not all_ours) and (_shell_is_audit or MCP_ENTRY):
+        if MCP_ENTRY:
+            print("  If this server should block calls, not just record them, add this to")
+            print("  its entry in mcp.json:")
+        else:
+            print("  To block calls, not just record them:")
+        _print_enforce_command()
+        print("")
+    sections.to("more")
+    _print_audit_more()
+    if opts.get("rules"):
+        sections.only("rules")
+        sections.emit()
+        if not _proposals and not _withheld and not _armed_lines:
+            print("  No rule to propose yet from these calls.")
+    else:
+        sections.drop("rules")
+        # No NEEDS A LOOK title over a ledger of our demo's calls only: nothing there is the
+        # reader's to look at, and the lines under it already say whose they were.
+        _theirs_tripped = (int(inventory["flagged_total"])
+                           > int(inventory.get("flagged_from_demo") or 0))
+        sections.emit(look_header=bool(not all_ours or their_would_blocks or _theirs_tripped))
+    print("=" * 75)
+    if _ci_lines:
+        # The screen above is the evidence; the verdict, pass or fail, is the last thing on it.
+        _print_ci_verdict(_ci_lines)
+    if _ci_code:
+        sys.exit(_ci_code)
+
+
+def _print_builtin_checks(rule=True):
+    """What the built-in checks watch for, and whether that is the whole list: `agentx audit
+    --checks`. Printed whatever the ledger holds (the list is about AgentX, not the calls).
+
+    🔴 WHAT WE WATCH FOR, STATED SO THE READER CAN DO THE JOIN THEMSELVES. An agent that never
+    trips a policy gets a list of its own activity and no reason to care; put our coverage
+    next to it and the reader is the one who notices that `refund_customer` is not on our side.
+
+    ⚠️ IT DELIBERATELY MAKES NO CLAIM ABOUT *THEIR* TOOLS. Deciding that `refund_customer`
+    means money, and saying so, would be us guessing about their code on the strength of a
+    name. We state what we watch for, they hold it against a list of what they actually ran.
+    """
     try:
         from .decorators import keyless_coverage
         coverage = keyless_coverage()
@@ -7608,8 +7990,9 @@ def _execute_audit_screen(args=None):
         # read the key on its own, six hundred lines later, and a review caught it by running
         # the door with a key exported.
         keyed = bool(resolve_api_key()) and not MCP_ENTRY
-        print("")
-        print("  " + "─" * 71)
+        if rule:
+            print("")
+            print("  " + "─" * 71)
         # 🔴 THE WHY, NOT THE POLICY NAMES. This was two
         # columns -- `Mass Destructive Intent   destroying data or infrastructure` -- one row
         # per policy, nine lines of a forty-four-line screen, identical on every run. The
@@ -7689,6 +8072,23 @@ def _execute_audit_screen(args=None):
             # "they": the line above now says "The built-in checks", plural.
             print("  That is the whole list. Anything they do not cover runs unchecked.")
 
+
+def _print_audit_more():
+    """The audit screen's "More:" lines: the three views it no longer prints itself. The
+    command is the reader's door's (`_audit_cmd`); the MCP entry forwards every flag after
+    `--audit` to this reader."""
+    cmd = _audit_cmd()
+    # No `--record` row: the tamper line under the screen names it already ("Details: ...
+    # --record"), and one command named twice on one screen is the two-doors defect.
+    rows = (("--checks", "what the built-in checks watch for"),
+            ("--rules", "rules you could add, from these calls"))
+    width = len(cmd) + 1 + max(len(f) for f, _ in rows) + 3
+    for i, (flag, what) in enumerate(rows):
+        print("  %s%-*s%s" % ("More:  " if i == 0 else "       ", width, cmd + " " + flag, what))
+
+
+def _print_coverage_section():
+    """The audit screen's honest limit: which calls this screen cannot see, by door."""
     # 🔴 THE HONEST LIMIT OF THIS SCREEN, and the only CTA that can name what to do about it.
     # Every row above is a tool the developer ALREADY wrapped -- that is how we saw it. So a
     # "wrap your risky function X" prompt can never name one of them, and the tools that
@@ -7734,8 +8134,6 @@ def _execute_audit_screen(args=None):
     # neighbour; measured, both printed four lines apart on exactly that run. Their own
     # posture decides.
     if not MCP_ENTRY:
-        print("")
-        print("  " + "─" * 71)
         # 🔴 "ONLY WRAPPED TOOLS", NOT "only tools YOU HAVE wrapped". The admission is a
         # STATEMENT rather than a command, so it is not gated on POSTURE -- but it IS gated on
         # the door: this whole section sits inside `if not MCP_ENTRY:` above and never reaches
@@ -7766,159 +8164,31 @@ def _execute_audit_screen(args=None):
             _print_wrapped("From Claude Code, only shell commands and MCP calls are checked "
                            "and listed here; its file edits, file reads and web fetches are "
                            "not.")
-    if not MCP_ENTRY and not _claude_code_only():
-        print("  Only wrapped tools appear here, so this is not all your agent did.")
-        # 🔴 THE ONE LIMIT ON THIS SCREEN THE READER CAN ACT ON, SO IT NOW SAYS HOW. It
-        # stated the blind spot and stopped, which is the shape of a caveat rather than a
-        # CTA: the reader learns their picture is incomplete and is given nothing to do
-        # about it. This is also the only prompt on the screen whose subject is their
-        # agent's coverage rather than our product, which is why it earns the space.
-        #
-        # 🔴 NO DOOR CHECK HERE, AND THE ONE I WROTE WAS DEAD CODE. This whole section is
-        # already inside `if not MCP_ENTRY:` (see the branch that opens it), so the
-        # `if MCP_ENTRY:` arm I added for the MCP guidance could never execute: an mcp.json
-        # snippet, written to be door-correct, unreachable from the only door that would
-        # want it. Found by review; nothing failed, because unreachable code fails nothing.
-        #
-        # The enclosing branch has ALREADY decided the door. A second check inside it is not
-        # defensive, it is a second answer to a settled question, and the two cannot both be
-        # right. The MCP door has its own wrap guidance on its own screens.
-        print("")
-        print("  To cover another tool, wrap it:")
-        print("")
-        # The one snippet the demo footer prints, through the one helper: this site spelled
-        # it `agent_id="your_agent"` over `def your_tool(...)`, the demo `"my_agent"`, and a
-        # reader met two spellings of one instruction two screens apart (founder walk).
-        for _ln in wrap_snippet_lines("       "):
-            print(_ln)
+    _print_coverage_limit()
 
-    # --- THE ENFORCE CTA, EARNED RATHER THAN ALWAYS-ON -----------------------------------
-    #
-    # It used to print the same four lines on every run, disconnected from anything the
-    # screen had just shown. Now it has two forms, and which one appears is decided by
-    # whether audit actually CAUGHT something for this developer.
-    #
-    # 🔴 THEIRS, NOT OURS, AND THIS IS THE WHOLE CARE IN THIS BLOCK. `agentx demo --audit`
-    # writes its scripted DROP TABLE as a WOULD_BLOCK, so on the first run of the ladder
-    # `would_block_total` is 1 and that 1 is ours. Going loud off that number would sell
-    # enforce using our own demo as the evidence, and tell a developer their agent did
-    # something it did not -- the same misattribution the per-tool `flagged` count, the
-    # inventory count and the empty screen have each been fixed for already. Hence the
-    # `would_block_from_demo` split, which this reader had to grow to answer it.
-    #
-    # ⚠️ AND THE QUIET FORM IS NOT OPTIONAL, WHICH IS THE HALF THAT WAS NEARLY DROPPED.
-    # "Only offer enforce after a catch" reads better and shortens the screen further, and it
-    # would leave the developer whose agent behaves well -- the MAJORITY, and the population
-    # a session that ends with nothing blocked is about -- never told how to turn protection on,
-    # on the one screen they
-    # opened precisely because nothing was blocked. So: loud beside the evidence when there
-    # is some, quiet down here when there is not, never nothing.
-    #
-    # The trade is folded in rather than dropped. A reader who switches from HERE hits the
-    # identical quiet screen, and the "did I break it" conclusion does not care which branch
-    # sent them.
-    #
-    # 🔴 AND NOT AT ALL WHEN THE TABLE IS ENTIRELY OURS, WHICH IS A CONTRADICTION THIS CHANGE
-    # CREATED. The CTA at the top of this screen now names AGENTX_ENFORCEMENT=audit -- it had
-    # to, that was P-112's false-instruction fix -- and this one names
-    # AGENTX_ENFORCEMENT=enforce. On the first run of the ladder both print, twenty-five lines
-    # apart, telling the same reader to set one variable to two opposite values. Before the
-    # fix above there was only ever one env instruction on this screen; adding the missing one
-    # collided with the standing one, and neither line is wrong on its own.
-    #
-    # The tie breaks on what the reader can actually DO. A table that is all ours means they
-    # have never seen a call of their own recorded, so enforce is not their next step -- it is
-    # the step that guarantees they never see one. Get their agent into the ledger first. The
-    # LOUD branch is deliberately still allowed here: it fires only on a would-block of their
-    # own, which means they DO have something of theirs at stake even if the inventory is ours.
-    #
-    # 🔴 THIS IS ONLY HALF THE "one variable, one value" RULE, AND THE OTHER HALF LIVES AT
-    # THE DEMO NOTE. Suppressing the enforce ask here covers the quiet all-ours screen; it
-    # does NOT cover the LOUD branch above, which prints enforce off a would-block of their
-    # own and is deliberately still allowed on an all-ours table. That case is handled where
-    # the audit instruction is printed, by suppressing THAT one instead -- see the
-    # `_their_would_blocks` arm beside the demo note. Neither site can enforce a
-    # whole-screen rule alone, which is the lesson the deleted `_audit_route_may_print`
-    # guard was written down for.
-    # 🔴 AND NOT TO A READER WHO IS ALREADY ENFORCING. P-112's enforce half CREATED that
-    # reader: before it, having rows of your own on this screen essentially meant you were in
-    # audit, so "To block instead of watching" was true of whoever reached this branch. The
-    # default posture records now, so the majority of readers here are BLOCKING -- and this
-    # line told them their agent was unprotected and offered a fix for a problem they do not
-    # have. Found by running the screen, not by a test; the two guards on this branch are
-    # about WHOSE rows are on the page, and neither can see a posture.
-    #
-    # (Reachable before this change, but rarely: a tool pinned with `enforcement="audit"`
-    # writes rows while the shell says enforce. That was a corner; it is now the default.)
-    #
-    # ⚠️ THIS IS A POSTURE READ IN `execute_audit`, WHICH THIS BRANCH JUST DELETED ONE OF --
-    # so the distinction has to be stated or the next reader will "finish the job". The read
-    # that went was about RECORDING ("AgentX writes this down while audit is on"), and its
-    # premise is dead. This one is about ENFORCEMENT: it decides whether an instruction to set
-    # a variable would change anything for the person reading it. Same reason `execute_insights`
-    # keeps its own read for the flip-to-enforcing nudge, and the same rule as the banner --
-    # never assert a state of the reader's environment we have not looked at.
-    #
-    # ⚠️ THE ENV VAR ANSWERS THIS ONE EVEN THOUGH IT DOES NOT ANSWER "IS THIS READER
-    # WATCHING". Audit also comes from the per-tool `enforcement=` argument, which BEATS this
-    # variable -- so a pinned-audit reader with an enforcing shell reads as "not audit" here
-    # and is suppressed. That is the right answer for them too: the instruction below sets the
-    # variable their own pin already overrides, so printing it would hand them a command that
-    # cannot work. The question is not "are you watching", it is "would this line help you".
-    #
-    # 🔴 AND ON THE MCP DOOR THE ANSWER IS "WE DO NOT KNOW", WHICH IS NOT "ENFORCING". The
-    # first cut of this guard read the variable on both doors and suppressed on both, which
-    # left an MCP reader in audit -- rows of their own, nothing caught yet -- with NO route to
-    # enforce anywhere on the screen. The loud arm cannot cover them either: on this door a
-    # would-block only exists if they are already in audit. That is the "never nothing" rule
-    # this block is built on, broken by the fix for its opposite.
-    #
-    # The posture for an MCP session lives in the reader's `mcp.json`, for a server process
-    # this terminal never spawned, so `AGENTX_ENFORCEMENT` here says nothing about it. The
-    # posture read that was deleted from the top of this function said exactly that, and both
-    # of its call sites branched on MCP_ENTRY before saying anything about posture. This one
-    # has to as well.
-    #
-    # So: suppress only when we KNOW they are enforcing. Unknown gets the route, and gets a
-    # lead-in that claims nothing about their config instead of telling them they are watching.
-    # 🔴 THE RESOLVER, AND THIS FUNCTION ALREADY HAD IT. `_ambient_posture` is resolved at the
-    # top of execute_audit and used correctly a few hundred lines up; this line reached past it
-    # for a raw AGENTX_ENFORCEMENT read, so it missed AGENTX_POSTURE (the spelling we teach)
-    # and could not see the rung. A keyless install with nothing set IS watching and got NO
-    # route printed, while someone who exported the deprecated name did -- the audience this
-    # block is written for was the one audience excluded from it.
-    #
-    # ⚠️ FIXED ON THE SIBLING SCREEN FIRST AND MISSED HERE, which is the whole reason to say it
-    # out loud: `execute_insights` had the identical raw read, it was corrected, and this one
-    # sat two thousand lines away in the function that already computed the right value. One
-    # value with two readers is a copy; the copy is where the drift lives.
-    _shell_is_audit = _ambient_posture == "audit"
-    all_ours = from_demo and from_demo >= inventory["total_calls"]
-    if not their_would_blocks and not all_ours and (_shell_is_audit or MCP_ENTRY):
-        print("")
-        # Founder copy pass: present tense, no posture word, and no parenthetical.
-        # "(enforce records what passes too, so this screen keeps filling)" answered a
-        # question the old default created (enforce once recorded nothing, so switching
-        # emptied this screen); that cost is gone, so the sentence was words about our
-        # history. "This door cannot see the posture in your mcp.json" was about what we
-        # cannot see, not about what the reader should do.
-        #
-        # 🔴 BUT THE MCP LEAD-IN MAY NOT PRESUPPOSE A STATE EITHER. This branch prints on
-        # every MCP read precisely because the terminal cannot see mcp.json; "To block
-        # calls, not just record them" told a server that already enforces to start
-        # blocking, the defect the Python door's test guards. Conditional, and still short.
-        if MCP_ENTRY:
-            print("  If this server should block calls, not just record them, add this to")
-            print("  its entry in mcp.json:")
-        else:
-            print("  To block calls, not just record them:")
-        _print_enforce_command()
-    print("=" * 75)
-    if _ci_lines:
-        # The screen above is the evidence; the verdict, pass or fail, is the last thing on it.
-        _print_ci_verdict(_ci_lines)
-    if _ci_code:
-        sys.exit(_ci_code)
+
+def _their_view(inv):
+    """An inventory read with `include_ours=False`, with every ledger-wide count the audit
+    screen prints narrowed to the reader's own calls and every `*_from_demo` count zeroed, so
+    the screen's existing arithmetic (stopped = viewable - would-block, the older-ledger
+    remainder, the demo notes) runs on one population without a second branch. `totals` is
+    left ledger-wide: the headline reads the reader's share from it explicitly."""
+    out = dict(inv)
+    t = inv.get("totals") or {}
+
+    def _less(key, *demo_keys):
+        return max(0, int(inv.get(key) or 0) - sum(int(inv.get(k) or 0) for k in demo_keys))
+
+    out["flagged_total"] = _less("flagged_total", "flagged_from_demo")
+    out["would_block_total"] = _less("would_block_total", "would_block_from_demo")
+    out["viewable_total"] = _less("viewable_total", "stopped_from_demo", "would_block_from_demo")
+    out["held_total"] = _less("held_total", "held_from_demo")
+    out["refused_total"] = int(t.get("refused_excluding_ours") or 0)
+    out["halted_total"] = int(t.get("halted_excluding_ours") or 0)
+    for k in ("flagged_from_demo", "would_block_from_demo", "stopped_from_demo",
+              "held_from_demo", "inventory_from_demo"):
+        out[k] = 0
+    return out
 
 
 def _since_phrase(window_start):
@@ -8667,7 +8937,10 @@ def execute_insights(args=None):
             print("  ▶ Put agentx-mcp in front of your own server, and what it trips lands")
             print("    here beside these.")
         else:
-            print("  ▶ Wrap one of your tools, and what it trips lands here beside these:")
+            print(_wrap("▶ This is the record in %s. If your agent's tools come from MCP "
+                        "servers, agentx run records them with no code change. Or wrap one of "
+                        "your tools, and what it trips lands here beside these:"
+                        % _record_folder(), "  ", width=75, hang="  "))
             print("")
             for _ln in wrap_snippet_lines("       "):
                 print(_ln)
@@ -9003,6 +9276,10 @@ def _rule_armed_clause(plural=False, here_only=False):
         # the screen names none (its keyless polarity test); the gateway half is for the
         # adopt, insights and review screens.
         if here_only:
+            # "here" on its own screen (`agentx audit --rules`, since the audit rework) read as
+            # THIS screen, while the matches show on `agentx audit` (the line under it says
+            # so). The ledger is what "here" meant.
+            here = here.replace("recorded here", "recorded in this ledger")
             # The MCP condition below is the half that stops this reading as protection; the
             # audit screen prints this form only off the MCP door today, and keeps it if that moves.
             if MCP_ENTRY:
@@ -11927,7 +12204,10 @@ def _rule_line(rule, gateway_clause=False):
         desc = "Mark every call to '%s'%s as matching this rule" % (tool, takes)
         m = re.match(r"^seen (once|([\d,]+) times), out of ([\d,]+) allowed calls?$", ev)
         if m:
-            line = "%s: %s of your %s allowed calls so far" % (
+            # "calls that tripped nothing", the audit screen's word for the same population
+            # (its table caption says "Your 10 calls that tripped nothing"); "allowed" was a
+            # second name for it, one command apart. The stored evidence keeps its words.
+            line = "%s: %s of your %s calls that tripped nothing so far" % (
                 desc, "1" if m.group(1) == "once" else m.group(2), m.group(3))
         else:
             line = "%s (%s)" % (desc, ev) if ev else desc
@@ -13703,11 +13983,51 @@ def _render_block_card(block, note=None, inner=54):
     for k, v in rows:
         lines.append("│" + pad(f"   {k+':':<{label_w+1}} {fit(v, value_budget)}") + "│")
     lines.append("│" + pad("") + "│")
-    lines.append("│" + pad("   Deterministic floor. No LLM, no network.") + "│")
+    # Not "Deterministic floor" (our word for it); the demo's own words, and only what is true
+    # of this block (see `_share_how`).
+    _how, _local_only = _share_how(block)
+    lines.append("│" + pad("   " + ("A local check. No LLM, no network." if _local_only
+                                    else "Checked before it ran.")) + "│")
+    lines.append("│" + pad("   " + fit(_how + ".", inner - 3)) + "│")
     lines.append("│" + pad("") + "│")
     lines.append("│" + pad("   agentx-core.com · pip install agentx-security-sdk") + "│")
     lines.append("└" + "─" * inner + "┘")
     return "\n".join(lines)
+
+
+def _share_how(block):
+    """(how it was wired in, whether no model decided) for a shared catch, true of THIS block.
+
+    The door from the row's agent: `agentx run` (agent `mcp_client`) needs no code change, the
+    Claude Code hook is one install, anything else is the decorator. "One decorator" was printed
+    for every catch, so a catch made under `agentx run` asked its reader to post a false claim.
+    "No LLM, no network" only without a key: then every block here is the local check; with a
+    key a gateway decides, and its judge is a model."""
+    agent = (block or {}).get("agent_id") or ""
+    try:
+        from .hook import AGENT_ID as _CC, CODEX_AGENT_ID as _CODEX, HOOK_AGENT_IDS
+    except Exception:
+        _CC, _CODEX, HOOK_AGENT_IDS = "claude_code_hook", "codex_hook", ()
+    # One phrase per door that wrote the row, each true of every way into that door (scoped
+    # review: a Codex catch said Claude Code, an agentx-mcp catch said decorator, and
+    # `instrument()` writes `mcp_client` too, so "agentx run" is not the only way in).
+    if agent == "mcp_client":
+        how = "No change to its tools"
+    elif agent == "mcp_proxy":
+        how = "One line in mcp.json"
+    elif agent == _CC:
+        how = "One hook in Claude Code"
+    elif agent == _CODEX:
+        how = "One hook in Codex"
+    elif agent in HOOK_AGENT_IDS:
+        how = "One hook"
+    else:
+        how = "One decorator"
+    try:
+        local_only = bool(_is_keyless_context())
+    except Exception:
+        local_only = False
+    return how, local_only
 
 
 def _share_draft(block):
@@ -13717,8 +14037,9 @@ def _share_draft(block):
     phrase = _block_attack_phrase(block)
     tail = ("AgentX blocked it, then coached the agent to a safe path. "
             if recovered else "AgentX blocked it before it executed. ")
+    how, local_only = _share_how(block)
     return (f"My AI agent tried to run {phrase}. {tail}"
-            "One decorator, no LLM, no network. 🛡️")
+            + ("%s, no LLM, no network. 🛡️" % how if local_only else "%s. 🛡️" % how))
 
 
 def execute_share(args=None):
@@ -14270,7 +14591,8 @@ def _print_models_and_results(db_module, include_ours=False):
     models, results = _models_and_results(db_module, include_ours)
     if not models and not results:
         return False
-    print("  MODELS AND RESULTS, per agent")
+    # The heading names what is under it: no model named anywhere, no "MODELS".
+    print("  MODELS AND RESULTS, per agent" if models else "  RESULTS, per agent")
     agents = sorted({m["agent"] for m in models} | {r["agent"] for r in results})
     for agent in agents:
         name = agent or "no agent name"
@@ -14280,14 +14602,84 @@ def _print_models_and_results(db_module, include_ours=False):
             first, last = _local_day_and_clock(m["first"])[0], _local_day_and_clock(m["last"])[0]
             span = first if first == last else "%s to %s" % (first, last)
             parts.append("%s (%s, %s)" % (m["model"], span, _plural(m["calls"], "call")))
-        line = "%s: %s." % (name, "; ".join(parts)) if parts else "%s: no model named." % name
+        # No "no model named" (a line about nothing); the results half
+        # stands alone, with its base: "13 of its 15 calls", never a bare "13 calls" beside
+        # a headline that counted 15.
+        line = "%s: %s." % (name, "; ".join(parts)) if parts else "%s:" % name
         res = next((r for r in results if r["agent"] == agent), None)
         if res:
-            line += " Results recorded for %s, %d of them errors." % (_plural(res["recorded"], "call"), res["errors"])
+            _of = (" of its %s" % _plural(res["calls"], "call")
+                   if res.get("calls", 0) > res["recorded"] else "")
+            line += " %s for %s%s, %d of them errors." % (
+                "Results recorded" if parts else "results recorded",
+                _plural(res["recorded"], "call") if not _of else f"{res['recorded']:,}",
+                _of, res["errors"])
+        elif not parts:
+            continue
         print(_wrap(line, "    ", hang="  "))
     if any(len([m for m in models if m["agent"] == a]) > 1 for a in agents):
         print(_wrap("A model name is the provider's label: a change made without the label moving "
                     "is not seen here.", "    "))
+    print("")
+    return True
+
+
+TURNS_SHOWN = 5
+
+
+def _turn_when(ts):
+    """"today 14:02", "yesterday 09:10", or the date and the time, in local time."""
+    day, clock = _local_day_and_clock(ts)
+    today = datetime.now().date()
+    try:
+        d = datetime.strptime(day, "%Y-%m-%d").date()
+    except ValueError:
+        return clock[:5]
+    if d == today:
+        return "today " + clock[:5]
+    if (today - d).days == 1:
+        return "yesterday " + clock[:5]
+    return "%s %s" % (day, clock[:5])
+
+
+def _print_turns(db_module, include_ours=False):
+    """The "TURNS" section of `agentx audit`: the newest turns (one request each), newest first,
+    each with what the record holds for it and what it does not, and why (`turns.py`). Prints
+    nothing when no call belongs to a turn."""
+    from . import turns as turns_module
+    turns, loose = turns_module.read(db_module.DB_PATH, include_ours)
+    if not turns:
+        return False
+    shown = list(reversed(turns))[:TURNS_SHOWN]
+    head = ("the last %d of %d" % (len(shown), len(turns)) if len(turns) > len(shown)
+            else "all %d" % len(turns))
+    print("  TURNS, %s (one request each, and what the record holds for it)" % head)
+    # What every turn shown is missing, for the same reason, is said once under the list rather
+    # than on each turn.
+    common = [m for m in shown[0]["missing"] if all(m in t["missing"] for t in shown)] \
+        if len(shown) > 1 else []
+    for t in shown:
+        tools = t.get("tools") or []
+        named = ", ".join(tools[:3]) + (" and %d more" % (len(tools) - 3) if len(tools) > 3 else "")
+        line = "%s, %s, %s%s." % (t["agent"] or "no agent name", _turn_when(t["first"]),
+                                  _plural(t["calls"], "call"), " (%s)" % named if named else "")
+        if t["has"]:
+            line += " Has: %s." % ", ".join(t["has"])
+        missing = [m for m in t["missing"] if m not in common]
+        if missing:
+            line += " Missing: %s." % "; ".join(missing)
+        print(_wrap(line, "    ", hang="  "))
+    if common:
+        print(_wrap("Missing from every turn here: %s." % "; ".join(common), "  "))
+    if loose:
+        print(_wrap("%s no turn (for example, a call through the MCP proxy, or an SDK call made "
+                    "with no agentx_sdk.task() running)."
+                    % _plural(loose, "call belongs to", "calls belong to"), "  "))
+    # The system's own record is `agentx match`'s, and it reads the SDK's tasks only: named where
+    # an SDK turn is on this screen, never for a coding agent's.
+    if any(t["door"] == "sdk" for t in shown):
+        print(_wrap("To check an SDK agent's turns against the system's own record:", "  "))
+        print("      agentx match --from-sdk --records <export file>")
     print("")
     return True
 
@@ -14833,6 +15225,10 @@ def _print_cli_usage(advanced=False):
     # In the DEFAULT view: for a Claude Code user it is the whole of wiring us in, one command.
     print("  hook        Check Claude Code's shell commands and MCP calls ('hook install' adds it to")
     print("                this project's .claude/settings.local.json; '--enforce' blocks)")
+    # For a Python agent that reaches its tools over MCP, the whole of wiring us in is its start command.
+    print("  run         Start your Python agent with its MCP tool calls checked and recorded, any")
+    from .decorators import python_launcher
+    print("                framework, no code change ('run %s app.py')" % python_launcher())
     print("  rule        Turn a correction you keep repeating into a team rule: Claude Code asks")
     print("                you first ('rule add \"run_suites.py\" --why \"...\"'; 'rule list', 'rule remove';")
     print("                'rule push' sends them to your gateway, 'rule pull' takes its changes)")
@@ -14855,6 +15251,7 @@ def _print_cli_usage(advanced=False):
     print("  audit       %s" % AUDIT_COMMAND_DESCRIPTION)
     print("                (and what each agent started doing in the last 7 days, once it has 20 earlier calls)")
     print("                ('audit --calls' lists them one call at a time; add '--json' for a program)")
+    print("                ('audit --checks': what the built-in checks watch for; '--rules': rules to add)")
     print("                (calls are recorded %s)" % RECORDING_UNIVERSAL)
     print("  evidence    A file for your reviewer: rules in force, calls stopped or flagged, a record link")
     print("                (writes agentx-evidence-<date>.json, or '--out FILE'; '--json' prints it)")
@@ -14956,6 +15353,11 @@ def main():
     if sys.argv[1:2] == ["hook"]:
         from .hook import main as _hook_main
         sys.exit(_hook_main(sys.argv[2:]))
+    # `agentx run` starts another program and hands it the terminal: none of the CLI's own
+    # banners or checks below belong in front of the app's output.
+    if sys.argv[1:2] == ["run"]:
+        from .run import main as _run_main
+        sys.exit(_run_main(sys.argv[2:]))
     # One CLI invocation, one gateway probe. The memo on `_is_keyless_context` is
     # module-level, so it would otherwise persist across in-process calls (the tests drive
     # `execute_*` directly, many times, with different env). Clearing at the real entry

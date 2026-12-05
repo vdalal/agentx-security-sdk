@@ -737,7 +737,7 @@ def _carry_rules_from_policy_db(p, db_path=None):
                   % (len(carried), "" if len(carried) == 1 else "s", dbp, err), file=sys.stderr)
             return None
         print("📦 moved %d adopted rule%s from %s to %s; commit that file to share them"
-              % (len(carried), "" if len(carried) == 1 else "s", dbp, p))
+              % (len(carried), "" if len(carried) == 1 else "s", dbp, p), file=sys.stderr)
         return len(carried)
     except Exception:
         return None

@@ -1,4 +1,5 @@
 import atexit
+import contextvars
 import json
 import re
 import sqlite3
@@ -301,20 +302,23 @@ def door_counts(db_path=None):
     """The reader's own rows (ours excluded), split by the door that wrote them, or None when
     the ledger cannot be read.
 
-    {"claude_code": rows the Claude Code hook wrote, "code": every other row of theirs}
+    {"claude_code": rows the Claude Code hook wrote, "code": every other row of theirs,
+     "agentx_run": the part of "code" the MCP client patch wrote (`agentx run`, `instrument()`)}
 
     The audit screen picks its instructions from it: a Claude Code reader turns blocking on
-    where they start `claude`, and has no tool function to wrap."""
+    where they start `claude`, and has no tool function to wrap; an `agentx run` reader starts
+    the agent with `agentx run`."""
     from .hook import HOOK_AGENT_IDS
     path = db_path or DB_PATH
     if not os.path.exists(path):
-        return {"claude_code": 0, "code": 0}
+        return {"claude_code": 0, "code": 0, "agentx_run": 0}
     theirs, params = _our_agents_clause(negate=True)
     # Every agent id the hook writes (Claude Code, Codex, AgentX's own repository) is the hook's
     # door: none of those readers has a tool function to wrap.
     marks = ",".join("?" for _ in HOOK_AGENT_IDS)
     sql = ("SELECT COALESCE(SUM(agent_id IN (%s)), 0), "
-           "COALESCE(SUM(agent_id IS NULL OR agent_id NOT IN (%s)), 0) "
+           "COALESCE(SUM(agent_id IS NULL OR agent_id NOT IN (%s)), 0), "
+           "COALESCE(SUM(agent_id = 'mcp_client'), 0) "
            "FROM event_log WHERE %s" % (marks, marks, theirs))
     try:
         conn = calls_view(sqlite3.connect(read_only_uri(path), uri=True))
@@ -324,7 +328,7 @@ def door_counts(db_path=None):
             conn.close()
     except sqlite3.Error:
         return None
-    return dict(zip(("claude_code", "code"), row))
+    return dict(zip(("claude_code", "code", "agentx_run"), row))
 
 
 def is_our_agent(agent_id):
@@ -1003,6 +1007,30 @@ _EVENT_LOG_COLUMNS = [
     # `record_result_shapes` (the coding-agent hooks learn the result only then), through the
     # change journal like any other write. NULL when no result was seen. Appended at the END.
     ("result_shape",         "TEXT"),
+    # --- WHICH SESSION AND WHICH TURN THE CALL BELONGS TO -------------------------------------
+    #
+    # So a turn (one request, the calls made for it, and what the agent then said) can be put
+    # together from the ledger alone, with argument values off. Identifiers, never customer text.
+    # One rule per door, and NULL when the door cannot know, never a guess:
+    #   session_id: the coding-agent hook's session; the SDK's session trace (`trace_id_var`, the
+    #               same value as `trace_id` on its rows); the MCP proxy's session.
+    #   turn_id:    the hook: the prompt's id when the agent sends one, else "p<n>-<tag>", the n-th
+    #               prompt of the session (the tag keeps a resumed session's turns apart); the SDK: the run id `agentx_sdk.task()` made (random, new per
+    #               task; never the task's own id, which the developer chose and can be a ticket
+    #               number or an address); NULL with no task running, and always NULL from the MCP
+    #               proxy, which never sees where a turn starts or ends.
+    # Appended at the END.
+    ("session_id",           "TEXT"),
+    ("turn_id",              "TEXT"),
+    # --- WHICH RECORD THE CALL MADE OR CHANGED, AS A KEYED HASH ------------------------------
+    #
+    # HMAC-SHA256 (hex) of the record id the tool returned (a ticket's id, a charge's id), keyed
+    # with this ledger folder's own secret (`record_link.py`), never the id itself: `agentx match`
+    # hashes an export's ids with the same secret and joins a call to its record exactly, with
+    # argument values off. Which returned field is the record id: `record_link.py`'s list per
+    # tool, or the decorator's `record_id=`. Written after the call with the result shape. NULL
+    # when the result named no record id. Appended at the END.
+    ("record_link",          "TEXT"),
 ]
 
 RESULT_FIELDS_MAX = 20
@@ -2918,8 +2946,15 @@ def retention_dropped_row(cursor):
     return cursor.fetchone()
 
 
-def get_call_inventory(path=None, limit=25):
+def get_call_inventory(path=None, limit=25, include_ours=True):
     """P-92: what the agent DID, aggregated per tool. Never raises; returns a dict.
+
+    `include_ours=False` leaves our own demo and example rows out of the TOOL LIST and of
+    `total_calls` / `distinct_tools` / `window_start` (the list's own population), the way
+    `get_call_log(include_ours=False)` does for the per-call page. Every ledger-wide count
+    (`totals`, `flagged_total`, the `*_from_demo` counts) is unchanged, so a caller can still
+    say how many of ours were left out. `distinct_tools_theirs` and `window_start_theirs` are
+    the reader's own tools and first call over EVERY status, for a headline about their calls.
 
     Reads the INVENTORY rows only. The blocks are `agentx insights`' subject and are counted
     here purely so the report can say how many of this tool's calls we objected to -- the two
@@ -2975,10 +3010,21 @@ def get_call_inventory(path=None, limit=25):
              "distinct_tools": 0, "readable": True, "flagged_total": 0,
              "would_block_total": 0, "unclassified_total": 0, "flagged_from_demo": 0,
              "inventory_from_demo": 0, "viewable_total": 0, "would_block_from_demo": 0,
-             "stopped_from_demo": 0, "held_total": 0, "refused_total": 0, "halted_total": 0,
+             "stopped_from_demo": 0, "held_total": 0, "held_from_demo": 0,
+             "refused_total": 0, "halted_total": 0,
+             "distinct_tools_theirs": 0, "window_start_theirs": None,
              "totals": _empty_totals()}
     if not os.path.exists(path or DB_PATH):
         return empty
+    # The list's own filter: nothing when ours are kept, "and not ours" when they are not.
+    # Spliced into the one `WHERE status IS ?` of `_INVENTORY_SQL` (its `%s` is the quantity
+    # column, filled below; this clause holds no `%`).
+    _list_sql, _list_params = "", []
+    if not include_ours:
+        _list_sql, _list_params = _our_agents_clause(negate=True)
+        _list_sql = " AND " + _list_sql
+    _inventory_sql = _INVENTORY_SQL.replace("WHERE status IS ?", "WHERE status IS ?" + _list_sql)
+    _inventory_params = tuple(_INVENTORY_PARAMS) + tuple(_list_params)
     try:
         with _calls_connection(path) as conn:
             cursor = conn.cursor()
@@ -2990,10 +3036,10 @@ def get_call_inventory(path=None, limit=25):
             # column is a missing FIELD, never a missing ledger.
             _legacy = False
             try:
-                cursor.execute(_INVENTORY_SQL % "MAX(quantity)", _INVENTORY_PARAMS)
+                cursor.execute(_inventory_sql % "MAX(quantity)", _inventory_params)
             except sqlite3.OperationalError:
                 _legacy = True
-                cursor.execute(_INVENTORY_SQL % "0", _INVENTORY_PARAMS)
+                cursor.execute(_inventory_sql % "0", _inventory_params)
             rows = cursor.fetchall()
 
             tools = []
@@ -3016,7 +3062,8 @@ def get_call_inventory(path=None, limit=25):
                 # no extra query and no extra pass.
                 cursor.execute(
                     "SELECT DISTINCT arg_names, target_class, agent_id FROM event_log "
-                    "WHERE status IS ? AND tool_name IS ?", (INVENTORY_STATUS, name))
+                    "WHERE status IS ? AND tool_name IS ?" + _list_sql,
+                    (INVENTORY_STATUS, name, *_list_params))
                 distinct_rows = cursor.fetchall()
                 # Sliced to pairs here rather than widening `_union_arg_names_and_classes`,
                 # which get_would_block_summary also calls. Changing a shared signature to
@@ -3102,9 +3149,18 @@ def get_call_inventory(path=None, limit=25):
                 })
 
             cursor.execute(
-                "SELECT COUNT(*), MIN(timestamp) FROM event_log WHERE status IS ?",
-                (INVENTORY_STATUS,))
+                "SELECT COUNT(*), MIN(timestamp) FROM event_log WHERE status IS ?" + _list_sql,
+                (INVENTORY_STATUS, *_list_params))
             total, window_start = cursor.fetchone()
+
+            # The reader's own calls over every status: how many tools and since when. NULL
+            # tool names kept as one group, the `_ledger_totals` rule.
+            _theirs_sql, _theirs_params = _our_agents_clause(negate=True)
+            cursor.execute(
+                "SELECT (SELECT COUNT(*) FROM (SELECT DISTINCT tool_name FROM event_log WHERE "
+                + _theirs_sql + ")), MIN(timestamp) FROM event_log WHERE " + _theirs_sql,
+                (*_theirs_params, *_theirs_params))
+            distinct_tools_theirs, window_start_theirs = cursor.fetchone()
 
             # 🔴 GUARDED SEPARATELY, BECAUSE A MISSING TABLE IS NOT AN UNREADABLE LEDGER.
             # ledger_retention is created by init_db, so reading ANOTHER process's ledger
@@ -3311,6 +3367,10 @@ def get_call_inventory(path=None, limit=25):
             # ledger older than this version". The per-call screen lists them.
             cursor.execute("SELECT COUNT(*) FROM event_log WHERE status IS ?", (HELD_STATUS,))
             held_total = cursor.fetchone()[0] or 0
+            cursor.execute(
+                "SELECT COUNT(*) FROM event_log WHERE status IS ? AND " + _ours_sql,
+                (HELD_STATUS, *_ours_params))
+            held_from_demo = cursor.fetchone()[0] or 0
             # And the calls that did not run for want of a verdict, for the same screen.
             refused_total = _shared["refused"]
             halted_total = _shared["halted"]
@@ -3329,8 +3389,11 @@ def get_call_inventory(path=None, limit=25):
                 "unclassified_total": unclassified_total,
                 "viewable_total": viewable_total,
                 "held_total": held_total,
+                "held_from_demo": held_from_demo,
                 "refused_total": refused_total,
                 "halted_total": halted_total,
+                "distinct_tools_theirs": distinct_tools_theirs or 0,
+                "window_start_theirs": window_start_theirs,
                 "flagged_from_demo": flagged_from_demo,
                 "inventory_from_demo": inventory_from_demo,
                 # Handed over rather than discarded. It was computed here and thrown away,
@@ -3516,6 +3579,58 @@ def record_mcp_roster(server_key, names, path=None, only_if_present=False, repla
         return True
     except Exception:
         return False
+
+
+# What `agentx run` / `agentx_sdk.instrument()` did in this project: for each MCP server its calls
+# were named after, the name and where it came from (`developer`: the name the framework was
+# given; `server`: the server's own serverInfo.name, which any server can claim; `transport`:
+# the command or the URL's host), and each target it could not instrument (`not_instrumented`,
+# with why). One row per (kind, name, source), its time the latest.
+_CREATE_INSTRUMENTATION_SQL = """CREATE TABLE IF NOT EXISTS instrumentation (
+    kind   TEXT NOT NULL,
+    name   TEXT NOT NULL,
+    source TEXT NOT NULL,
+    detail TEXT,
+    ts     REAL NOT NULL,
+    PRIMARY KEY (kind, name, source)
+)"""
+
+
+def record_instrumentation(kind, name, source, detail=None, path=None):
+    """One row of what instrumentation did (`_CREATE_INSTRUMENTATION_SQL`). A repeat updates its
+    detail and time, never another column. Best-effort: returns whether it was written, never
+    raises."""
+    try:
+        with _connection(path) as conn:
+            conn.execute(_CREATE_INSTRUMENTATION_SQL)
+            conn.execute(
+                "INSERT INTO instrumentation (kind, name, source, detail, ts) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(kind, name, source) DO UPDATE SET detail = excluded.detail, "
+                "ts = excluded.ts",
+                (str(kind), str(name), str(source), None if detail is None else str(detail)[:500],
+                 time.time()))
+            # Kept as long as the ledger's calls are (/privacy says 30 days for both).
+            conn.execute("DELETE FROM instrumentation WHERE ts < ?",
+                         (time.time() - _RETENTION_DAYS * 86400,))
+            conn.commit()
+        return True
+    except Exception:
+        return False
+
+
+def get_instrumentation(path=None):
+    """Every instrumentation row, newest first, as dicts. [] when there are none or the ledger
+    cannot be read. Never raises."""
+    try:
+        if not os.path.exists(path or DB_PATH):
+            return []
+        with _connection(path) as conn:
+            rows = conn.execute("SELECT kind, name, source, detail, ts FROM instrumentation "
+                                "ORDER BY ts DESC").fetchall()
+        return [{"kind": k, "name": n, "source": s, "detail": d, "ts": t}
+                for k, n, s, d, t in rows]
+    except Exception:
+        return []
 
 
 def get_mcp_roster(path=None):
@@ -3769,6 +3884,33 @@ def _empty_totals():
     out["reversibility_readable"] = False
     out["reversibility_unlabelled"] = 0
     return out
+
+
+def _theirs_totals(cursor):
+    """The reader's own share of `_ledger_totals`' partition, our demo and example rows left
+    out: rows, inventory, flagged (verdicts only), unclassified, distinct_tools, window_start.
+    The other three terms (observed, refused, halted) already ride in `_ledger_totals` as
+    `*_excluding_ours`, so `inventory + flagged + observed + refused + halted + unclassified
+    == rows` holds for these as it does ledger-wide. Same NULL rules as there."""
+    t_sql, t_params = _our_agents_clause(negate=True)
+    cursor.execute(
+        "SELECT COUNT(*), MIN(timestamp), "
+        "(SELECT COUNT(*) FROM (SELECT DISTINCT tool_name FROM event_log WHERE " + t_sql + ")) "
+        "FROM event_log WHERE " + t_sql, (*t_params, *t_params))
+    rows, window_start, distinct_tools = cursor.fetchone()
+    cursor.execute("SELECT COUNT(*) FROM event_log WHERE status IS ? AND " + t_sql,
+                   (INVENTORY_STATUS, *t_params))
+    inventory = cursor.fetchone()[0] or 0
+    _op_sql, _op_params = _had_an_opinion_clause()
+    cursor.execute("SELECT COUNT(*) FROM event_log WHERE " + _op_sql
+                   + " AND status IS NOT NULL AND " + t_sql, (*_op_params, *t_params))
+    flagged = cursor.fetchone()[0] or 0
+    cursor.execute("SELECT COUNT(*) FROM event_log WHERE status IS NULL AND " + t_sql,
+                   tuple(t_params))
+    unclassified = cursor.fetchone()[0] or 0
+    return {"rows": rows or 0, "inventory": inventory, "flagged": flagged,
+            "unclassified": unclassified, "distinct_tools": distinct_tools or 0,
+            "window_start": window_start}
 
 
 def _ledger_totals(cursor):
@@ -4107,7 +4249,7 @@ def get_call_log(path=None, limit=50, offset=0, include_ours=True):
     # Every key the success path returns, so a caller never has to branch on which of the
     # three exits it got. The missing-file and unreadable exits differ ONLY in `readable`.
     empty = {"readable": True, "rows": [], "shown": 0, "covers_all": True,
-             "totals": _empty_totals(),
+             "totals": _empty_totals(), "theirs": None,
              "window_start": None}
     if not os.path.exists(path or DB_PATH):
         return empty
@@ -4206,6 +4348,9 @@ def get_call_log(path=None, limit=50, offset=0, include_ours=True):
                 # computes them. Handing over the block rather than a hand-picked pair is
                 # what stops a caller inventing a subtraction between two populations.
                 "totals": totals,
+                # The reader's own share of that partition, when ours are left out of the
+                # page: the header then counts the rows the page can list.
+                "theirs": None if include_ours else _theirs_totals(cursor),
                 "window_start": window_start,
                 "covers_all": not (dropped_row and dropped_row[0]),
             }
@@ -5366,8 +5511,11 @@ def _bump_audit_counters(tool_name, stats, in_audit):
 def record_call(trace_id, agent_id, tool_name, arguments=None, stats=None, stats_lock=None,
                 in_audit=False, description=None, matched_rule=None, uncompared_rule=None,
                 row_cap=None, reversibility=None, unsized_write=False, declared_args=None,
-                dest_arguments=None, model=None):
-    """P-92: record ONE call that passed, in ANY posture. Best-effort, never raises.
+                dest_arguments=None, model=None, session_id=None, turn_id=None):
+    """P-92: record ONE call that passed, in ANY posture. Best-effort, never raises. Returns the
+    row's id, or None when nothing was written.
+
+    `session_id` / `turn_id`: as `log_intercept`'s (None reads the SDK's own).
 
     `declared_args`: the argument names the tool's schema declared (MCP door), so the hosts
     recorded are read from exactly the text the shield read.
@@ -5471,7 +5619,7 @@ def record_call(trace_id, agent_id, tool_name, arguments=None, stats=None, stats
     # `status != INVENTORY_STATUS`, so an observation is fsynced where routine traffic is not.
     # That is the right side of that rule -- this is the rare row the product exists to keep --
     # but it is a real per-call cost on a keyed install, paid only by unsized writes.
-    log_intercept(trace_id, agent_id, tool_name, rule_id, rule_name,
+    return log_intercept(trace_id, agent_id, tool_name, rule_id, rule_name,
                   UNSIZED_WRITE_STATUS if unsized_write else INVENTORY_STATUS,
                   arg_names=names, amount=amount, target_class=target_class,
                   quantity=quantity, posture=("audit" if in_audit else "enforce"),
@@ -5482,7 +5630,7 @@ def record_call(trace_id, agent_id, tool_name, arguments=None, stats=None, stats
                       declared_args),
                   dest_domains=_dest_domains_value(
                       arguments if dest_arguments is None else dest_arguments),
-                  model=model)
+                  model=model, session_id=session_id, turn_id=turn_id)
 
 
 def _task_model():
@@ -5491,6 +5639,26 @@ def _task_model():
     try:
         from . import runs
         return runs.current_model()
+    except Exception:
+        return None
+
+
+def _sdk_session():
+    """The SDK's session trace in this context (`decorators.trace_id_var`), or None: the hook and
+    the MCP proxy never set it. Read late, like `_task_model`. Never raises."""
+    try:
+        from .decorators import trace_id_var
+        return str(trace_id_var.get()) if trace_id_var.get() else None
+    except Exception:
+        return None
+
+
+def _task_turn():
+    """The run id of the task running in this context (`agentx_sdk.task()`), or None. Never
+    raises."""
+    try:
+        from . import runs
+        return runs.current_run()
     except Exception:
         return None
 
@@ -5512,15 +5680,62 @@ def record_result_shapes(shapes, path=None):
                     "SELECT id FROM event_log WHERE trace_id = ? AND result_shape IS NULL", (trace,))]
                 if not ids:
                     continue
-                _guard(conn, ids)
-                conn.execute("UPDATE event_log SET result_shape = ? WHERE id IN (%s)"
-                             % ",".join("?" * len(ids)), [json.dumps(shape, sort_keys=True)] + ids)
-                _journal(conn, ids)
+                _write_result(conn, ids, shape)
                 written += len(ids)
             conn.commit()
     except Exception:
         return None             # nothing committed: the rows counted so far were rolled back
     return written
+
+
+# A `record_link` as `_hook_note.record_link` writes it: one keyed hash, 32 hex. Anything else is
+# not written: the field crosses a file the agent can write.
+_RECORD_LINK_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _write_result(conn, ids, shape):
+    """Write one result onto rows `ids`, inside the caller's transaction: its shape, and its record
+    link when the shape carries one (`"link"`, popped off: the link is its own column)."""
+    shape = dict(shape)
+    link = shape.pop("link", None)
+    link = link if isinstance(link, str) and _RECORD_LINK_RE.match(link) else None
+    _guard(conn, ids)
+    marks = ",".join("?" * len(ids))
+    text = json.dumps(shape, sort_keys=True)
+    if link:
+        try:
+            conn.execute("UPDATE event_log SET result_shape = ?, record_link = ? WHERE id IN (%s)"
+                         % marks, [text, link] + list(ids))
+            _journal(conn, ids)
+            return
+        except sqlite3.OperationalError as exc:
+            if "no such column" not in str(exc):
+                raise           # locked: the caller keeps the result for next time
+    conn.execute("UPDATE event_log SET result_shape = ? WHERE id IN (%s)" % marks,
+                 [text] + list(ids))
+    _journal(conn, ids)
+
+
+def record_result_rows(row_ids, shape, path=None):
+    """Write a call's result (`shape`, with its `"link"` when it has one) onto the rows its own
+    check wrote, by their ids: the decorator's trace names its whole session, so a trace would
+    reach every row of it. Only rows with no shape yet. Returns the rows written, None when nothing
+    committed. Never raises."""
+    p = path or DB_PATH
+    ids = [int(i) for i in (row_ids or []) if i]
+    if not ids or not os.path.exists(p):
+        return 0
+    try:
+        with _connection(p) as conn:
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM event_log WHERE id IN (%s) AND result_shape IS NULL"
+                % ",".join("?" * len(ids)), ids)]
+            if ids:
+                _write_result(conn, ids, shape)
+            conn.commit()
+    except Exception:
+        return None
+    return len(ids)
 
 
 def models_seen(path=None, since=None):
@@ -5543,6 +5758,63 @@ def models_seen(path=None, since=None):
     except Exception:
         return []
     return [{"agent": a or "", "model": m, "first": f, "last": l, "calls": n} for a, m, f, l, n in rows]
+
+
+# Rows that are not calls: what a server did, and a call's read-back (its own call has a row).
+_NOT_A_CALL = (SERVER_EVENT_STATUS, UNCONFIRMED_STATUS, CONFIRMED_STATUS)
+# Calls that did not run, so they returned nothing: stopped, held, refused, halted. A RECOVERED row
+# is a stopped call the agent then got past another way.
+NOT_RUN_STATUSES = ("CHALLENGED", "RECOVERED", HELD_STATUS, REFUSED_STATUS, HALTED_STATUS)
+
+
+def turns_seen(path=None, include_ours=False):
+    """(turns, calls in no turn) from the ledger. A turn is every call row sharing a `turn_id` in one
+    session: [{"agent", "door" ("hook" or "sdk"), "session", "turn", "first", "last" (epoch
+    seconds), "calls", "tools" (each tool's name once, in the order called), "results", "errors",
+    "not_run", "no_result"}], oldest first. `no_result` counts calls that ran and have no result
+    recorded. Our demo and example agents are left out unless asked. ([], 0) on a ledger that
+    predates the columns. Never raises."""
+    p = path or DB_PATH
+    if not os.path.exists(p):
+        return [], 0
+    try:
+        with _calls_connection(p) as conn:
+            rows = conn.execute(
+                "SELECT agent_id, trace_id, session_id, turn_id, timestamp, status, result_shape, "
+                "tool_name FROM event_log WHERE status NOT IN (%s) ORDER BY timestamp, id"
+                % ",".join("?" * len(_NOT_A_CALL)), _NOT_A_CALL).fetchall()
+    except Exception:
+        return [], 0
+    turns, order, loose = {}, [], 0
+    for agent, trace, session, turn, ts, status, shape, tool in rows:
+        if not include_ours and is_demo_agent(agent):
+            continue
+        if not turn:
+            loose += 1
+            continue
+        key = (session or "", turn)
+        t = turns.get(key)
+        if t is None:
+            t = turns[key] = {"agent": agent or "", "door": "hook" if str(trace or "").startswith("hook-") else "sdk",
+                              "session": session or "", "turn": turn, "first": ts, "last": ts,
+                              "calls": 0, "tools": [], "results": 0, "errors": 0, "not_run": 0,
+                              "no_result": 0}
+            order.append(key)
+        t["last"] = ts
+        t["calls"] += 1
+        if tool and tool not in t["tools"]:
+            t["tools"].append(tool)
+        if status in NOT_RUN_STATUSES:
+            t["not_run"] += 1
+        elif shape:
+            t["results"] += 1
+            try:
+                t["errors"] += 0 if json.loads(shape).get("ok") else 1
+            except Exception:
+                pass
+        else:
+            t["no_result"] += 1
+    return [turns[k] for k in order], loose
 
 
 # --- digests sent (`agentx digest`) -------------------------------------------------------------
@@ -5696,8 +5968,10 @@ def iter_call_rows(path=None):
 
 
 def results_seen(path=None, since=None):
-    """[{"agent", "recorded", "errors"}]: per agent, how many calls have a result shape and how
-    many of those were errors; [] when none have one (or the ledger predates the column)."""
+    """[{"agent", "recorded", "errors", "calls"}]: per agent, how many calls have a result shape,
+    how many of those were errors, and how many calls it made in all (every status, the same
+    window), so a screen can say "13 of its 15 calls"; [] when none have one (or the ledger
+    predates the column)."""
     p = path or DB_PATH
     if not os.path.exists(p):
         return []
@@ -5709,6 +5983,15 @@ def results_seen(path=None, since=None):
                 sql += " AND timestamp >= ?"
                 args.append(since)
             rows = conn.execute(sql, args).fetchall()
+            count_sql = "SELECT agent_id, COUNT(*) FROM event_log"
+            if since is not None:
+                count_sql += " WHERE timestamp >= ?"
+            count_sql += " GROUP BY agent_id"
+            # Summed, not assigned: a NULL agent and an empty one are one key here, as they are
+            # in `out` below, so their counts add (assigning let one group overwrite the other).
+            calls = {}
+            for a, n in conn.execute(count_sql, args).fetchall():
+                calls[a or ""] = calls.get(a or "", 0) + (n or 0)
     except Exception:
         return []
     out = {}
@@ -5717,7 +6000,8 @@ def results_seen(path=None, since=None):
             ok = bool(json.loads(raw).get("ok"))
         except Exception:
             continue
-        rec = out.setdefault(agent or "", {"agent": agent or "", "recorded": 0, "errors": 0})
+        rec = out.setdefault(agent or "", {"agent": agent or "", "recorded": 0, "errors": 0,
+                                           "calls": calls.get(agent or "", 0)})
         rec["recorded"] += 1
         rec["errors"] += 0 if ok else 1
     return [out[a] for a in sorted(out)]
@@ -5726,11 +6010,20 @@ def results_seen(path=None, since=None):
 def log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, status, tokens=None, time_saved=None,
                   arg_names=None, amount=0.0, target_class=None, challenge_issued=None,
                   quantity=0.0, posture=None, rule_uncompared=None, row_cap=None,
-                  reversibility=None, dest_hosts=None, dest_domains=None, model=None):
+                  reversibility=None, dest_hosts=None, dest_domains=None, model=None,
+                  session_id=None, turn_id=None):
     # `model`: the provider's model label. None reads the one the running task declared
     # (`agentx_sdk.task(model=...)`), so every door that writes through here carries it.
     if model is None:
         model = _task_model()
+    # `session_id` / `turn_id`: see the columns' comment. None reads the SDK's own (its session
+    # trace, and the run of the task running here); the hook and the MCP proxy pass theirs, and
+    # "" for "this door has none" (stored as NULL).
+    if session_id is None:
+        session_id = _sdk_session()
+    if turn_id is None:
+        turn_id = _task_turn()
+    session_id, turn_id = session_id or None, turn_id or None
     # `dest_hosts`: ALREADY reduced to hosts by `_dest_hosts_value`, same contract as the
     # shape parameters below. Never pass a URL or an argument value here.
     # `dest_domains`: ALREADY reduced to recipient domains by `_dest_domains_value`. Never an
@@ -5850,7 +6143,8 @@ def log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, status,
                     # `_marks` and nowhere else. The shape-only rung (no marks) keeps the
                     # shape on a ledger that predates every mark column; the legacy insert
                     # below the loop is the last resort, and its error still propagates.
-                    _marks = (("model", model), ("dest_domains", dest_domains), ("dest_hosts", dest_hosts),
+                    _marks = (("turn_id", turn_id), ("session_id", session_id),
+                              ("model", model), ("dest_domains", dest_domains), ("dest_hosts", dest_hosts),
                               ("reversibility", reversibility),
                               ("row_cap", row_cap), ("rule_uncompared", rule_uncompared))
                     _shape_cols = ("arg_names", "amount", "target_class", "challenge_issued",
@@ -5925,9 +6219,34 @@ def log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, status,
     _writes_since_prune += 1
     if _writes_since_prune >= _PRUNE_EVERY_WRITES:
         prune_ledger()
+    # The call's own rows, for its result (`call_rows`).
+    if row_id:
+        rows = _call_rows.get()
+        if rows is not None:
+            rows.append(row_id)
     # The row's id, so a keyless block can name ITS row (`local-<id>`, the evidence file's
     # `ledger_id`) instead of the rule. None when the write did not land.
     return row_id
+
+
+# The rows one protected call's check wrote, collected while the decorator's wrapper runs it
+# (`call_rows`), so the tool's result lands on those rows and no other: the decorator's trace
+# names its whole session. A list set by the wrapper before the check; the async wrapper's check
+# runs in a copied context, which shares the list, so it is filled there too.
+_call_rows = contextvars.ContextVar("agentx_call_rows", default=None)
+
+
+def call_rows():
+    """Start collecting this call's rows: returns (the list, a token for `end_call_rows`)."""
+    rows = []
+    return rows, _call_rows.set(rows)
+
+
+def end_call_rows(token):
+    try:
+        _call_rows.reset(token)
+    except Exception:
+        _call_rows.set(None)
 
 def get_lifetime_stats(exclude_ours=False):
     """Calculates cumulative stats and identifies the Top Offender using V2 Schema.

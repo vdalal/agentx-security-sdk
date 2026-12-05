@@ -37,6 +37,15 @@ import uuid
 from urllib.parse import urlencode
 from datetime import date, datetime, timezone
 from pathlib import Path
+import builtins as _builtins
+
+
+def print(*args, **kwargs):  # noqa: A001
+    """The notice and the nudge print inside the developer's own process, whose stdout may be a
+    stdio MCP server's JSON-RPC stream: stderr, as everything decorators.py prints."""
+    if kwargs.get("file") is None:
+        kwargs["file"] = sys.stderr
+    _builtins.print(*args, **kwargs)
 
 from .links import DISCORD_URL  # canonical community link (leaf module, stdlib-safe)
 

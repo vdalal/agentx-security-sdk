@@ -11,8 +11,11 @@ file, beside it, keeps what the ledger does not, and only when the developer ask
 - With a task running, each protected call that ran: its tool, its agent, its argument names, and
   what its ``verify=`` found.
 - What the tool declared it changes, when it did (``@agentx_protect(effect="books")``).
+- When the tool returned the id of the record it made or changed: a keyed hash of that id
+  (``link``), which `agentx match` joins on, never the id.
 - With ``AGENTX_KEEP_ARG_VALUES=1``: the argument values too, so `agentx match` can check a
-  record against what the call asked. Off unless set. A value under a secret's
+  record against what the call asked, and the returned record ids themselves (``records``),
+  nothing else the tool returned. Off unless set. A value under a secret's
   name is kept as "[withheld]", by the same rule the SDK uses to keep secrets off the wire
   (`flow.py`).
 
@@ -139,6 +142,23 @@ def write_soon(fn, *args):
         pass
 
 
+def write_later(fn, *args):
+    """`write_soon` without the wait, from any thread: for a write nothing needs to see when the
+    call returns (a call's result shape onto its ledger row), so a synchronous tool call does not
+    pay for a second transaction. Lands in order on the writer; `flush()` waits for it. Never
+    raises."""
+    try:
+        if threading.current_thread().name.startswith(_WRITER_PREFIX):
+            fn(*args)
+            return
+        _writer.submit(fn, *args)
+    except Exception:
+        try:
+            fn(*args)
+        except Exception:
+            pass
+
+
 def flush(timeout=5.0):
     """Wait, up to `timeout` seconds, until every line handed to the writer so far is in the file.
     In an async agent or a notebook the lines are written a moment after task(), the call or
@@ -205,6 +225,13 @@ def current_task():
     """The id of the task this context is running, or None."""
     current = _task_var.get()
     return current[0] if current else None
+
+
+def current_run():
+    """The run id of the task this context is running (new on each `task()`), or None: the ledger's
+    `turn_id` for a call made inside it."""
+    current = _task_var.get()
+    return current[1] if current else None
 
 
 def current_model():
@@ -732,7 +759,8 @@ def started():
     return None
 
 
-def note_call_later(tool, arguments, read_back=None, raised=None, at=None, effect=None, agent=None):
+def note_call_later(tool, arguments, read_back=None, raised=None, at=None, effect=None, agent=None,
+                    link=None, record_ids=None):
     """`note_call` in two halves: the line is built now, in the caller's context (the task, the run,
     the time, the argument values as the call had them, the file), and the returned function writes
     it, so it can run on the writer thread without waiting on the event loop. `at` is when the tool
@@ -763,6 +791,12 @@ def note_call_later(tool, arguments, read_back=None, raised=None, at=None, effec
             entry["read_back"] = read_back
         if raised:
             entry["raised"] = str(raised)
+        # The record the call made or changed: its keyed hash (`_hook_note.record_link`), which
+        # `agentx match` joins on with values off; the ids themselves only with values kept.
+        if link:
+            entry["link"] = str(link)
+        if keep and record_ids:
+            entry["records"] = {str(f): _kept(f, v) for f, v in record_ids}
         target = path()
     except Exception:
         return None

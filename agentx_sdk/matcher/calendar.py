@@ -546,7 +546,17 @@ def check_bookings(runs, events, window, task_of, read_tools=(), book_tools=(), 
                      '(or, for a log written by anything else, list it in a mapping file\'s "book_tools")',
                      c.tool)
                 continue
+            if getattr(c, "values_not_kept", False):
+                # Placed by its link, with no arguments kept: who and when cannot be read, which is
+                # not the same as a call that named neither.
+                skip("their argument values were not kept (AGENTX_KEEP_ARG_VALUES=1 keeps them)", c.tool)
+                continue
             booking = _booking_of(c, organizers, owner)
+            if booking is None and c.unknown_args:
+                # A value the log withheld or cut short may be the person or the time.
+                skip("an argument value was withheld or cut short in the run file, and the rest name no "
+                     "one person and one start time", c.tool)
+                continue
             if booking is None:
                 skip("each names no one person and one start time", c.tool)
                 continue
