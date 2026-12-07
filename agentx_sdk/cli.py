@@ -11396,6 +11396,8 @@ def execute_holds(args, gateway_url, api_key, admin_key=None, admin_refusal=None
         except Exception:
             return _sanitize_detail(str(v or ""), limit=40)
     _zone = _local_zone_phrase()
+    # Either key reads the gateway's copy (`execute_allowlist` too), as the TypeScript `holds` does.
+    _alts = _hold_safe_alternatives(rows, gateway_url, api_key or admin_key or "")
     print(f"\n⏸️  {_plural(len(rows), 'call')} waiting for your answer, newest first"
           f"{' (' + _zone + ')' if _zone else ''}:")
     for r in rows:
@@ -11418,8 +11420,44 @@ def execute_holds(args, gateway_url, api_key, admin_key=None, admin_refusal=None
         # A host or a path is never split at its hyphen (`api.data-` / `sync.io` misreads).
         for _line in textwrap.wrap(_why, width=68, break_on_hyphens=False, break_long_words=False):
             print(f"     {_line}")
+        # The rule's safe alternative, which the agent reads if you deny or dismiss the call, so
+        # the person deciding sees it too.
+        _alt = _alts.get(_hold_rule_id(r))
+        if _alt:
+            # Ending as the agent reads it (`team_rules._sentence_end`): with a full stop.
+            _alt = _sanitize_detail(_alt, limit=300)
+            _alt += "" if _alt[-1:] in ".!?" else "."
+            for _line in textwrap.wrap("Safe alternative: " + _alt,
+                                       width=68, break_on_hyphens=False, break_long_words=False):
+                print(f"     {_line}")
     print("\n   ▶ agentx holds approve|deny <receipt>")
     print("=" * 75)
+
+
+def _hold_rule_id(row):
+    """The team rule id that held `row`, or None: its `policy_id`, else the "Team rule <id>" name."""
+    rid = row.get("policy_id")
+    if isinstance(rid, str) and rid.startswith("team-"):
+        return rid
+    m = re.match(r"(?i)team rule (team-\S+)", str(row.get("policy_violated") or ""))
+    return m.group(1) if m else None
+
+
+def _hold_safe_alternatives(rows, gateway_url, api_key):
+    """{team rule id: its safe alternative} for the rules that held `rows`: the gateway's copy (the
+    one that held them), else this project's file. Asked only when a team rule held a row; {} when
+    none can be read. Never raises."""
+    if not any(_hold_rule_id(r) for r in rows):
+        return {}
+    try:
+        from . import team_rules
+        rules = team_rules._gateway_rules(gateway_url, api_key) if api_key else None
+        if rules is None:
+            rules = team_rules.read_team_rules()
+        return {r["id"]: r["safe_alternative"].strip() for r in rules
+                if isinstance(r.get("safe_alternative"), str) and r["safe_alternative"].strip()}
+    except Exception:
+        return {}
 
 
 def _allowlist_review_items():
@@ -14673,7 +14711,7 @@ def _print_turns(db_module, include_ours=False):
         print(_wrap("Missing from every turn here: %s." % "; ".join(common), "  "))
     if loose:
         print(_wrap("%s no turn (for example, a call through the MCP proxy, or an SDK call made "
-                    "with no agentx_sdk.task() running)."
+                    "outside agentx_sdk.turn())."
                     % _plural(loose, "call belongs to", "calls belong to"), "  "))
     # The system's own record is `agentx match`'s, and it reads the SDK's tasks only: named where
     # an SDK turn is on this screen, never for a coding agent's.
@@ -15417,7 +15455,13 @@ def main():
     # the flag, which is the shape this codebase keeps having to re-fix.
     # A version request is machine output too: `agentx --version` stdout is the version alone,
     # as `agentx-mcp --version` gives (cold-install walk).
-    _chrome = (sys.stderr if "--json" in sys.argv[1:]
+    # `agentx rule export` with no file (or `--to -`) prints the rules for an agent's system
+    # prompt: its stdout is that text alone, or the banner lands in the prompt.
+    _argv = sys.argv[1:]
+    _export_to_stdout = (_argv[:2] == ["rule", "export"]
+                         and ("--to" not in _argv
+                              or _argv[_argv.index("--to") + 1:_argv.index("--to") + 2] == ["-"]))
+    _chrome = (sys.stderr if "--json" in sys.argv[1:] or _export_to_stdout
                or sys.argv[1:2] in (["--version"], ["version"]) else sys.stdout)
     print("🛡️  AgentX", file=_chrome)
     print("=" * 75, file=_chrome)

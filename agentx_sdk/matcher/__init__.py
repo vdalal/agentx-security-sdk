@@ -188,8 +188,7 @@ def run(tasks_path=None, log_path=None, records_path=None, mapping=None, adapter
     runs = adapters.read_runs(log_path, mapping.get("log")) if log_path else None
     sdk_notes = []
     if sdk_path:
-        from . import sdk_log
-        tasks, runs, sdk_notes = sdk_log.read(sdk_path)
+        tasks, runs, sdk_notes, sdk_path = _read_sdk(sdk_path)
     if adapter == "generic":
         adapter = adapters.sniff(records_path)     # a calendar or a Twilio export needs no --adapter
         if adapter == "generic":
@@ -272,9 +271,68 @@ def run(tasks_path=None, log_path=None, records_path=None, mapping=None, adapter
         for f in findings:
             if getattr(f, "records", None) and all(r.id in twice for r in f.records):
                 f.reason += ' The same bookings are under "Done twice" above.'
-    inputs = ({"sdk log": sdk_path, "records": records_path} if sdk_path
+    # "sdk log" is one path, as before this read two (the first file read); "sdk logs" lists every
+    # run file read, so a program reads one shape whatever the folder holds.
+    sdk_paths = list(sdk_path) if isinstance(sdk_path, (list, tuple)) else [sdk_path] if sdk_path else []
+    inputs = ({"sdk log": sdk_paths[0], "sdk logs": sdk_paths, "records": records_path} if sdk_path
               else {"tasks": tasks_path, "log": log_path, "records": records_path})
     return result, findings, inputs, problems
+
+
+def _read_sdk(sdk_path):
+    """(tasks, runs, notes, what was read) from one run file, or from two (Python's and
+    TypeScript's, both found when no file was named). With two, a file that has nothing to check is
+    said in a note and the other is still read; a task id in both is taken from the first. What was
+    read is the path, or the list of the two when both were."""
+    from . import sdk_log
+    if not isinstance(sdk_path, (list, tuple)):
+        return sdk_log.read(sdk_path) + (sdk_path,)
+    tasks, runs, notes, seen, failed, read = [], [], [], set(), [], []
+    for path in sdk_path:
+        try:
+            got_tasks, got_runs, got_notes = sdk_log.read(path)
+        except adapters.InputError as e:
+            failed.append(e)
+            continue
+        read.append(path)
+        for task in got_tasks or []:
+            if task.id not in seen:
+                seen.add(task.id)
+                tasks.append(task)
+        runs.extend(got_runs)
+        notes.extend("%s: %s" % (path, n) for n in got_notes)
+    if len(failed) == len(sdk_path):
+        raise failed[0]
+    notes.extend("Not read: %s" % e for e in failed)
+    return tasks or None, runs, notes, (read[0] if len(read) == 1 else read)
+
+
+TS_LEDGER_FILE = ".agentx-calls.jsonl"      # the TypeScript SDK's ledger: ts-sdk/src/ledger.ts LEDGER_FILE
+TS_LEDGER_ENV = "AGENTX_TS_LEDGER_PATH"     # and where it moves it: ts-sdk/src/ledger.ts ledgerPath()
+
+
+def _default_sdk_paths(python_run_file):
+    """The run file(s) `--from-sdk` reads when no file is named: Python's, beside `.agentx.db`, and
+    the TypeScript SDK's, beside `.agentx-calls.jsonl`. Both when both are there; TypeScript's alone
+    when only it is; otherwise Python's (whose absence the reader then explains)."""
+    from .. import runs as runs_module
+    ts_ledger = os.environ.get(TS_LEDGER_ENV) or TS_LEDGER_FILE
+    ts_run_file = os.path.abspath(ts_ledger) + runs_module._SUFFIX
+    python_there, ts_there = os.path.exists(python_run_file), os.path.exists(ts_run_file)
+    if ts_there and python_there:
+        return [_shown(python_run_file), _shown(ts_run_file)]
+    if ts_there:
+        return _shown(ts_run_file)
+    if python_there:
+        return _shown(python_run_file)
+    from . import sdk_log
+    raise adapters.InputError(
+        "no record of tasks here: looked for %s (the Python SDK's) and %s (the TypeScript SDK's%s). "
+        "The agent writes one when it runs a request inside %s; set "
+        "AGENTX_KEEP_ARG_VALUES=1 so its calls can be compared with your records. Run this in the "
+        "folder the agent ran in, or name the file: --from-sdk FILE." % (_shown(python_run_file), _shown(ts_run_file),
+                              ", where %s puts it" % TS_LEDGER_ENV if os.environ.get(TS_LEDGER_ENV)
+                              else "; %s moves it" % TS_LEDGER_ENV, sdk_log.TASK_CALL))
 
 
 def _day(r):
@@ -310,8 +368,11 @@ def _parser():
     p.add_argument("--json", action="store_true", help="print the report as JSON, for a program")
     p.add_argument("--demo", action="store_true", help="show the report on a practice week with 11 mistakes planted")
     p.add_argument("--from-sdk", dest="from_sdk", nargs="?", const="", metavar="FILE",
-                   help="read the tasks and the log from this SDK's own record (agentx_sdk.task() and "
-                        "reply(), with AGENTX_KEEP_ARG_VALUES=1) instead of --tasks and --log")
+                   help="read the tasks and the log from this SDK's own record (written by turn() and "
+                        "turn.reply(); with AGENTX_KEEP_ARG_VALUES=1 its calls can be compared with the "
+                        "records) instead of --tasks and --log. With no "
+                        "FILE: .agentx.db.runs.jsonl, the TypeScript SDK's .agentx-calls.jsonl.runs.jsonl, "
+                        "or both when both are there")
     return p
 
 
@@ -347,7 +408,11 @@ def main(argv=None):
                   "--tasks, --log and --demo.", file=sys.stderr)
             return 2
         from .. import runs as runs_module
-        sdk_path = args.from_sdk or _shown(runs_module.path())
+        try:
+            sdk_path = args.from_sdk or _default_sdk_paths(runs_module.path())
+        except adapters.InputError as e:
+            print("agentx match: %s" % e, file=sys.stderr)
+            return 2
     started = time.time()
     try:
         mapping = load_mapping(args.map_path)

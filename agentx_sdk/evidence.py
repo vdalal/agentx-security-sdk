@@ -695,7 +695,12 @@ def _turns(db_path):
     return [{"agent": t["agent"], "door": t["door"], "session": t["session"], "turn": t["turn"],
              "first": _iso(t["first"]), "last": _iso(t["last"]), "calls": t["calls"],
              "tools": t.get("tools") or [], "results": t["results"], "errors": t["errors"], "has": t["has"],
-             "missing": t["missing"]} for t in found]
+             "missing": t["missing"],
+             # The team rules the agent was told in this turn, ids and versions, never words;
+             # `when` says before its first call or during it (`turns.told_for`).
+             "told": [{"rule": x["rule"], "version": x["version"], "route": x["route"],
+                       "how_known": x["how_known"], "at": _iso(x["at"]), "when": x["when"]}
+                      for x in t.get("told") or []]} for t in found]
 
 
 def build(db_path=None):

@@ -1,4 +1,6 @@
-__version__ = "0.6.0"
+__version__ = "0.6.1"
+# 0.6.1: `agentx match --from-sdk` reads the TypeScript SDK's run file by default, and
+# `rules_for_agent()` tells the agent its team rules.
 # 0.6.0, not 0.5.16: `agentx run` records an agent with no code change, and every call now
 # names its turn. A new way in is worth the signal a minor number gives. 0.5.16 was never
 # published. A pin like `~=0.5.14` stays on 0.5.x and will not take this release; `>=0.5.14`
@@ -14,7 +16,7 @@ __version__ = "0.6.0"
 # The BUILD stamps the upload day into the package (build_stamp.py), so this in-tree
 # value is never hand-edited and does not move with __version__; it is only the
 # default a source checkout reads, and what the staleness tests read.
-__released__ = "2026-12-05"
+__released__ = "2026-12-06"
 
 # The rule "never ship SDK source under a version that is ALREADY published" still
 # stands; what is gone is the hand-maintained `__published__` constant that used to
@@ -75,17 +77,26 @@ from .decorators import (
     AgentXUnconfirmedError,
 )
 from .client import AgentXClient
+# A key chosen per call, for one process serving many customers (envfile.py).
+from .envfile import use_key, AgentXKeyError
 # What the agent was asked and said, kept on this machine for `agentx match` (runs.py).
-from .runs import task, reply
+from .runs import turn, Turn, task, reply
 # Tool calls checked and recorded with no decorator (instrumentation.py); `agentx run` arms it.
 from .instrumentation import instrument
+# The team rules as text for the agent's instructions (team_rules.py).
+from .team_rules import rules_for_agent
 
 __all__ = [
+    "turn",
+    "Turn",
     "task",
     "reply",
     "instrument",
+    "rules_for_agent",
     "agentx_protect",
     "AgentXClient",
+    "use_key",
+    "AgentXKeyError",
     "record_spend",
     "start_secure_session",
     "reset_strike_state",

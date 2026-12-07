@@ -2444,6 +2444,10 @@ def prune_ledger(path=None, now=None, max_age_days=None, max_rows=None):
                         blocks += cursor.fetchone()[0] or 0
                         dropped += _chain_delete(conn, "id < ?", (floor_id,))
 
+            # What the agent was told, trimmed by the same days and rows (the privacy page
+            # promises the ledger's retention for everything in it).
+            _prune_rule_exposure(conn, cutoff, cap)
+
             # 🔴 COMMIT THE DELETIONS BEFORE ANY BOOKKEEPING. They are the work; the counter
             # only DESCRIBES the work. In the first draft both lived in one transaction, so a
             # failure writing the counter rolled the deletions back with it -- the ledger
@@ -3586,6 +3590,114 @@ def record_mcp_roster(server_key, names, path=None, only_if_present=False, repla
 # given; `server`: the server's own serverInfo.name, which any server can claim; `transport`:
 # the command or the URL's host), and each target it could not instrument (`not_instrumented`,
 # with why). One row per (kind, name, source), its time the latest.
+# --- WHAT THE AGENT WAS TOLD ---------------------------------------------------------
+#
+# One row each time a team rule was put in front of the agent: by `rules_for_agent()` (its text
+# handed to the developer's code for the agent's instructions), or in the text of a stop. Rule
+# ids and versions only, never the rule's words, which stay in the rules file. Read per turn
+# (`turns.py`): for each turn, which rules the agent was told, how, and when (before the turn's
+# first call, or during the turn), so "broke the rule" can be told apart from "was never told".
+# A rules_for_agent() run with no SDK session writes nothing (`team_rules._record_handed`). Trimmed
+# with the ledger's own
+# retention (`prune_ledger`): the same days and the same number of rows.
+_CREATE_RULE_EXPOSURE_SQL = """CREATE TABLE IF NOT EXISTS rule_exposure (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp    REAL NOT NULL,
+    session_id   TEXT,
+    turn_id      TEXT,
+    rule_id      TEXT NOT NULL,
+    rule_version TEXT,
+    route        TEXT NOT NULL,
+    how_known    TEXT NOT NULL
+)"""
+# How the rule reached the agent. `system_prompt`: handed to the developer's code by
+# `rules_for_agent()`. `stop`: in the text of a stop or hold the rule made. (Two more come with the
+# instructions-file export: `instructions` and `session_message`.)
+EXPOSURE_ROUTES = ("system_prompt", "stop", "instructions", "session_message")
+# `exact`: AgentX put the text in front of the agent, or handed it to the code that does.
+# `in_file`: it was in a file the agent loads; AgentX cannot see the agent read it.
+EXPOSURE_HOW = ("exact", "in_file")
+_EXPOSURE_ID_MAX = 200
+
+
+def record_rule_exposure(rules, route, how_known="exact", session_id=None, turn_id=None,
+                         path=None, now=None):
+    """Write one row per (rule_id, rule_version) in `rules`. `session_id` / `turn_id` None read the
+    SDK's own (its session trace and the task running here, as `log_intercept` does); "" for
+    none. Returns the number of rows written, or None when nothing could be written. Never raises.
+
+    Makes the ledger when there is none: `rules_for_agent()` usually runs before the agent's first
+    call, and a record of what the agent was told is the reason it was called."""
+    try:
+        if route not in EXPOSURE_ROUTES or how_known not in EXPOSURE_HOW:
+            return None
+        rows = []
+        for item in rules or ():
+            rid, version = (item if isinstance(item, (tuple, list)) else (item, None))[:2]
+            if not isinstance(rid, str) or not rid or len(rid) > _EXPOSURE_ID_MAX:
+                continue
+            if _ROSTER_CONTROL_RE.search(rid):
+                continue
+            version = version if isinstance(version, str) and len(version) <= 32 else None
+            rows.append((rid, version))
+        if not rows:
+            return 0
+        if session_id is None:
+            session_id = _sdk_session()
+        if turn_id is None:
+            turn_id = _task_turn()
+        session_id, turn_id = session_id or None, turn_id or None
+        if path is None and not os.path.exists(DB_PATH):
+            init_db()
+        stamp = time.time() if now is None else now
+        with _connection(path) as conn:
+            conn.execute(_CREATE_RULE_EXPOSURE_SQL)
+            conn.executemany(
+                "INSERT INTO rule_exposure (timestamp, session_id, turn_id, rule_id, "
+                "rule_version, route, how_known) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(stamp, session_id, turn_id, rid, version, route, how_known)
+                 for rid, version in rows])
+            conn.commit()
+        return len(rows)
+    except Exception:
+        return None
+
+
+def read_rule_exposure(path=None):
+    """Every exposure row, oldest first, as dicts; [] when there is no ledger or no table. Never
+    raises."""
+    try:
+        if not os.path.exists(path or DB_PATH):
+            return []
+        with _connection(path) as conn:
+            cur = conn.execute(
+                "SELECT timestamp, session_id, turn_id, rule_id, rule_version, route, how_known "
+                "FROM rule_exposure ORDER BY id")
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+    except Exception:
+        return []
+
+
+def _prune_rule_exposure(conn, cutoff, cap):
+    """The ledger's retention on `rule_exposure`: rows older than `cutoff`, then the oldest beyond
+    `cap`. Inside `prune_ledger`'s transaction. Never raises: a table that is not there yet, or a
+    pass that fails, leaves the call rows' trim to commit on its own."""
+    try:
+        conn.execute(_CREATE_RULE_EXPOSURE_SQL)
+        conn.execute("DELETE FROM rule_exposure WHERE timestamp < ?", (cutoff,))
+        if cap is not None:
+            if cap <= 0:
+                conn.execute("DELETE FROM rule_exposure")
+            else:
+                row = conn.execute("SELECT id FROM rule_exposure ORDER BY id DESC LIMIT 1 OFFSET ?",
+                                   (cap - 1,)).fetchone()
+                if row:
+                    conn.execute("DELETE FROM rule_exposure WHERE id < ?", (row[0],))
+    except Exception:
+        pass
+
+
 _CREATE_INSTRUMENTATION_SQL = """CREATE TABLE IF NOT EXISTS instrumentation (
     kind   TEXT NOT NULL,
     name   TEXT NOT NULL,

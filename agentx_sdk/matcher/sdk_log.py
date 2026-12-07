@@ -1,8 +1,8 @@
 """The SDK's own record as `agentx match`'s tasks and log: `agentx match --from-sdk --records FILE`.
 
-Reads the run file beside the ledger (`agentx_sdk/runs.py`): each `agentx_sdk.task()` is a task,
-the protected calls that ran under it are its run, and its `agentx_sdk.reply()` is what the agent
-said. A call is matched to a record by its argument values, so the values must have been kept
+Reads the run file beside the ledger (`agentx_sdk/runs.py`): each `agentx_sdk.turn()` is a task,
+the protected calls that ran inside it are its run, and its `turn.reply()` is what the agent said
+(the deprecated `task()` and `reply()` write the same lines). A call is matched to a record by its argument values, so the values must have been kept
 (AGENTX_KEEP_ARG_VALUES=1 where the agent ran); a task with a call recorded without them is left
 out and counted, never guessed at.
 """
@@ -16,6 +16,8 @@ NOT_KEPT = "[unrecorded]"
 
 KEEP_VALUES_HINT = ("Set AGENTX_KEEP_ARG_VALUES=1 where the agent runs, run it again, then run this "
                     "command again.")
+# What a request runs inside, in both SDKs' words: the run file may be either's.
+TASK_CALL = "turn() (agentx_sdk.turn() in Python, turn() from @agentx-core/security-sdk in TypeScript)"
 
 
 def _known(value):
@@ -51,9 +53,9 @@ def read(file_path):
     from .. import runs as runs_module
     import os
     if not os.path.exists(file_path):
-        raise InputError("%s: no record of tasks here. The agent writes it when it calls "
-                         "agentx_sdk.task() at the start of each task (and agentx_sdk.reply() at the end), "
-                         "with AGENTX_KEEP_ARG_VALUES=1 set." % file_path)
+        raise InputError("%s: no record of tasks here. The agent writes it when it runs each request "
+                         "inside %s, with turn.reply() at the end; set AGENTX_KEEP_ARG_VALUES=1 so its "
+                         "calls can be compared with your records." % (file_path, TASK_CALL))
     entries = runs_module.read(file_path)
     # The secret the agent hashed its records' ids with (`record_link`), beside the ledger this
     # run file sits beside. Never made here: with none, no link can be read.
@@ -166,8 +168,8 @@ def read(file_path):
         raise InputError("%s: the calls here were recorded without their argument values, so none can be "
                          "matched to a record. %s" % (file_path, KEEP_VALUES_HINT))
     if not runs and not tasks:
-        raise InputError("%s: no task was recorded here yet. The agent writes one when it calls "
-                         "agentx_sdk.task() at the start of each task." % file_path)
+        raise InputError("%s: no task was recorded here yet. The agent writes one when it runs a "
+                         "request inside %s." % (file_path, TASK_CALL))
     for run in runs:
         for call in run.calls:
             if getattr(call, "read_back", None) in read_backs:
@@ -196,7 +198,7 @@ def read(file_path):
                         "it" if by_link == 1 else "they", "it is" if by_link == 1 else "each is",
                         "its", "" if dropped_tasks else " " + KEEP_VALUES_HINT))
     if headless:
-        notes.append("%d %s left out: %s start (the task() line) is not in the file, so %s calls cannot "
+        notes.append("%d %s left out: %s start (the request line turn() writes) is not in the file, so %s calls cannot "
                      "be checked against what was asked."
                      % (headless, "run was" if headless == 1 else "runs were",
                         "its" if headless == 1 else "their", "its" if headless == 1 else "their"))

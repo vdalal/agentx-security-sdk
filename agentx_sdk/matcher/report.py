@@ -203,16 +203,20 @@ def to_markdown(result, inputs, findings=(), plugin_problems=(), plain=False, de
     else:
         lines.append("Files read:")
         for k, v in inputs.items():
+            if k == "sdk log" and inputs.get("sdk logs"):
+                v = inputs["sdk logs"]       # every run file read, named once
+            elif k == "sdk logs":
+                continue
             if v:
-                lines.append("  %-8s %s" % (k, v))
+                lines.append("  %-8s %s" % (k, " and ".join(v) if isinstance(v, (list, tuple)) else v))
         # Its reach, said once: "nothing to look at" below means nothing among these files.
         lines.append(REACH)
     lines.append("")
     seen = []
     if inputs.get("tasks") or inputs.get("sdk log") or demo:
-        seen.append("%d tasks" % c.get("tasks", 0))
+        seen.append(_n(c.get("tasks", 0), "task"))
     if inputs.get("log") or inputs.get("sdk log") or demo:
-        seen.append("%d runs with %d calls" % (c.get("runs", 0), c.get("calls", 0)))
+        seen.append("%s with %s" % (_n(c.get("runs", 0), "run"), _n(c.get("calls", 0), "call")))
     recs = _n(c.get("records", 0), "record")
     if getattr(result, "records_kind", None) == "calendar":
         recs = _n(c.get("events", 0), "calendar event")

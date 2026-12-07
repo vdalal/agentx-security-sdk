@@ -79,31 +79,38 @@ def _open(args, kwargs, skip=0):
     if runs._task_var.get():
         return False
     agent, given = _starting(args[skip:], kwargs)
-    runs.task(_request_of(given) if runs.keeping_values() else "", model=_model_of(agent))
+    runs._begin(_request_of(given) if runs.keeping_values() else "", model=_model_of(agent))
     return True
 
 
-def _close(result, opened):
+def _close(result, opened, error=None):
     from . import runs
     if not opened:
         return
     if result is None:
-        runs._task_var.set(None)          # it raised: the turn ends with no reply
+        # It raised: the turn ends with no reply, and the run file says it ended on an error, by
+        # the error's type only, as `agentx_sdk.turn()` does, so `agentx audit` says so rather
+        # than "no turn.reply() for it".
+        current = runs._task_var.get()
+        if error is not None and current:
+            runs._write_end(current, error)
+        runs._task_var.set(None)
         return
     out = getattr(result, "final_output", None)
-    runs.reply(_text_of(out) if runs.keeping_values() else "")
+    runs._end_with_reply(_text_of(out) if runs.keeping_values() else "")
 
 
 def _wrap_async(fn, skip=0):
     @functools.wraps(fn)
     async def run(*args, **kwargs):
         opened = _open(args, kwargs, skip)
-        result = None
         try:
             result = await fn(*args, **kwargs)
-            return result
-        finally:
-            _close(result, opened)
+        except BaseException as err:
+            _close(None, opened, type(err))
+            raise
+        _close(result, opened)
+        return result
     run._agentx_wrapped = True
     return run
 
@@ -112,12 +119,13 @@ def _wrap_sync(fn, skip=0):
     @functools.wraps(fn)
     def run(*args, **kwargs):
         opened = _open(args, kwargs, skip)
-        result = None
         try:
             result = fn(*args, **kwargs)
-            return result
-        finally:
-            _close(result, opened)
+        except BaseException as err:
+            _close(None, opened, type(err))
+            raise
+        _close(result, opened)
+        return result
     run._agentx_wrapped = True
     return run
 

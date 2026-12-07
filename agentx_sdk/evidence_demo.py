@@ -169,7 +169,7 @@ def _drive(folder, clock, now):
         appt_day = (day + timedelta(days=3)).strftime("%Y-%m-%d")
         kind = rng.choice(_KINDS)
         at(when)
-        runs.task("Book %s a %s on %s" % (patient["name"], kind, appt_day))
+        runs._begin("Book %s a %s on %s" % (patient["name"], kind, appt_day))
         tools["lookup_patient"](patient_id=pid)
         at(when + timedelta(seconds=20))
         slots = tools["find_slots"](day=appt_day)
@@ -198,7 +198,7 @@ def _drive(folder, clock, now):
         at(when + timedelta(seconds=60))
         tools["send_sms"](to=patient["phone"],
                           message="Booked: %s on %s." % (kind, start.replace("T", " ")[:16]))
-        runs.reply("Booked %s for %s at %s." % (patient["name"], appt_day, start[11:16]))
+        runs._end_with_reply("Booked %s for %s at %s." % (patient["name"], appt_day, start[11:16]))
 
     for d in range(DAYS):
         day = (first_local + timedelta(days=d)).astimezone(timezone.utc)

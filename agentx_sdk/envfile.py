@@ -5,6 +5,7 @@ atexit and must not drag in requests/numpy — the 0.3.1 import-safety lesson) c
 read the project `.env` without importing cli.py and its heavy dependency graph.
 cli.py re-exports load_env_file from here for backward compatibility.
 """
+import contextvars
 import os
 
 
@@ -228,7 +229,13 @@ def resolve_api_key(overlay=None):
     (`overlay`), which is what the CLI does. The runtime does NOT read `.env` for the key, and
     this does not change that: a key in a file nobody exported must not flip a running agent
     to enforce.
+
+    A key set by `use_key()` comes first. It is the call's own key, so the header, the posture,
+    whether arguments are sent and the held-call wait all follow it with no other edit.
     """
+    call_key = _CALL_KEY.get()
+    if call_key:
+        return call_key
     val = (os.environ.get("AGENTX_API_KEY") or "").strip()
     if not val and overlay is not None:
         val = str(overlay.get("AGENTX_API_KEY") or "").strip()
@@ -238,6 +245,103 @@ def resolve_api_key(overlay=None):
 # Admin keys. An admin key approves held calls and pushes lists and team rules. The gateway refuses it for checking
 # calls; these name it when it turns up where an agent can read it.
 ADMIN_KEY_PREFIX = "agentx_sk_a_"
+
+
+# A key chosen per call, so one process can check, keep and hold calls for many customers, each
+# under that customer's own key. The key is the only wall between two customers' records, so the
+# four rules below are what keep it a wall:
+#   1. No silent fallback. A blank key raises at once. Falling back to AGENTX_API_KEY would file a
+#      customer's call under another key, or check it as keyless.
+#   2. AGENTX_REQUIRE_CALL_KEY=1 makes a protected call outside any use_key() raise instead of using
+#      the process key, so a missed wrapper is an error, not a misfiled call.
+#   3. No admin keys: an admin key approves held calls, so an agent holding one could approve its own.
+#   4. Threads. A ContextVar follows asyncio tasks, and the SDK's own executor copies the context,
+#      but a raw threading.Thread starts with none. A partner's own thread needs
+#      `contextvars.copy_context().run`; rule 2 catches one that lost its key.
+_CALL_KEY = contextvars.ContextVar("agentx_call_key", default=None)
+
+REQUIRE_CALL_KEY_ENV = "AGENTX_REQUIRE_CALL_KEY"
+
+# What each open use_key() block must undo on exit, innermost last, kept per task (a ContextVar),
+# so one use_key() object entered from two tasks at once undoes each task's own entry.
+_USE_KEY_UNDO = contextvars.ContextVar("agentx_use_key_undo", default=())
+
+
+class AgentXKeyError(Exception):
+    """A key use_key() refuses, or a protected call with no key of its own while
+    AGENTX_REQUIRE_CALL_KEY is set. Not a block: nothing was checked, and the call did not run."""
+
+
+class use_key:
+    """Check, keep and hold every protected call inside this block under `key`.
+
+        with agentx_sdk.use_key(dealer.agentx_key):
+            run_agent_for(dealer)
+
+    The key holds in this task and anything it awaits. A thread you start yourself needs
+    `contextvars.copy_context().run` to carry it. Use it for keys of one owner: the process's own
+    note of the keys it holds reaches each of them.
+
+    The key is checked when use_key() is called, not when the block is entered, so a blank or
+    admin key raises at the line that passed it.
+
+    Each block is its own run (trace): the first protected call inside starts one, and the run
+    outside comes back on exit. Without that, one worker thread serving dealers in turn kept one
+    run for all of them, so one dealer's blocked retries counted towards the next dealer's halt.
+
+    One use_key() object may be entered from several tasks or threads at once: what each entry
+    must undo is kept in that task's own context, never on the object."""
+
+    def __init__(self, key):
+        value = key.strip() if isinstance(key, str) else ""
+        if not value:
+            raise AgentXKeyError(
+                "use_key() needs an AgentX key, and this one is blank: check that this customer's "
+                "key is set. It does not fall back to the process's key (AGENTX_API_KEY), so a "
+                "call is never filed under the wrong key.")
+        if value.startswith(ADMIN_KEY_PREFIX):
+            raise AgentXKeyError(
+                "use_key() was given an admin key (agentx_sk_a_...). An admin key approves held "
+                "calls, so an agent holding one could approve its own. Pass the customer's agent "
+                "key (agentx_sk_h_...).")
+        self._key = value
+
+    def __enter__(self):
+        # Imported here: decorators imports this module at its top.
+        from .decorators import trace_id_var
+        undo = (_CALL_KEY.set(self._key), trace_id_var.set(""))
+        _USE_KEY_UNDO.set(_USE_KEY_UNDO.get() + (undo,))
+        return self
+
+    def __exit__(self, *exc):
+        from .decorators import trace_id_var
+        stack = _USE_KEY_UNDO.get()
+        key_token, trace_token = stack[-1]
+        _USE_KEY_UNDO.set(stack[:-1])
+        trace_id_var.reset(trace_token)
+        _CALL_KEY.reset(key_token)
+        return False
+
+    def __repr__(self):
+        # Never the key: a repr ends up in logs and tracebacks.
+        return "use_key(<key>)"
+
+
+def call_key_required():
+    """AGENTX_REQUIRE_CALL_KEY is on (1, true, yes or on), from the process environment only: a
+    project .env an agent can edit must not be able to turn the wall off. Read on each call."""
+    return (os.environ.get(REQUIRE_CALL_KEY_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def check_call_key(tool_name):
+    """Raise AgentXKeyError when AGENTX_REQUIRE_CALL_KEY is on and this protected call has no key of
+    its own. Asked before the call is checked, recorded or run."""
+    if call_key_required() and not _CALL_KEY.get():
+        raise AgentXKeyError(
+            f"{tool_name} did not run: AGENTX_REQUIRE_CALL_KEY is set and this call is outside "
+            "any use_key(). Wrap the customer's work in `with agentx_sdk.use_key(key):`. Code run "
+            "in another thread, a library's thread pool included, needs "
+            "contextvars.copy_context().run to carry the key.")
 
 
 def admin_key_within_agent_reach():

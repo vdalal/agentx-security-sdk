@@ -144,9 +144,39 @@ def _check_rule(r, p):
                          % (p, rid, r.get("where_ask_unsupported")))
     if not isinstance(r.get("active", True), bool):
         raise ValueError("%s: rule %s has an active value that is not true or false" % (p, rid))
+    _check_safe_alternative(r, p, rid)
     _check_only_in(r, p, rid)
     _check_number(r, p, rid)
     return r
+
+
+# The safe way to do what a rule asks about, shown to the agent after "Safe alternative:" in a
+# stop, in a denied hold and in the rules it is told. One line of text: a control character would
+# start a second line in what the agent reads.
+SAFE_ALTERNATIVE_MAX = 300
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")      # the gateway's `_CONTROL_CHARS_RE`
+
+
+def safe_alternative_problem(value):
+    """Why `value` cannot be a rule's safe alternative, or None when it can.
+    🔴 MIRROR of the gateway's `_team_rule_safe_alternative_problem`."""
+    if not isinstance(value, str):
+        return "is not text"
+    if not value.strip():
+        return "is empty"
+    if len(value) > SAFE_ALTERNATIVE_MAX:
+        return "is longer than %d characters" % SAFE_ALTERNATIVE_MAX
+    if _CONTROL_RE.search(value):
+        return "holds a line break or another control character"
+    return None
+
+
+def _check_safe_alternative(r, p, rid):
+    if "safe_alternative" not in r:
+        return
+    problem = safe_alternative_problem(r["safe_alternative"])
+    if problem:
+        raise ValueError("%s: rule %s has a safe_alternative that %s" % (p, rid, problem))
 
 
 def _check_only_in(r, p, rid):
@@ -206,6 +236,47 @@ def team_rules_fingerprint(rules):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+# The fields that change what a rule checks or what it says to the agent. Who added it, when, its
+# id and whether it is switched on are left out: re-adding the same rule, or switching it off and
+# on, is the same rule to the agent.
+# 🔴 THE GATEWAY VERSIONS THE SAME FIELDS (`_TEAM_RULE_VERSION_FIELDS`), pinned by a test.
+RULE_VERSION_FIELDS = ("tools", "match", "argument", "hold_at", "currency", "currency_field", "unit",
+                       "recipient", "only_in", "action", "where_ask_unsupported", "why",
+                       "safe_alternative")
+# What the readers assume when a rule leaves these out, so leaving one out is the same rule.
+_RULE_VERSION_DEFAULTS = {"action": "ask", "where_ask_unsupported": "warn"}
+
+
+def rule_version(rule):
+    """A short, stable name for what one rule checks and says: 8 hex characters, or None for
+    something that is not a rule. A record names the version the agent was told, so it can say
+    whether that is still the rule in force. Computed when read, never stored.
+    🔴 THE GATEWAY COMPUTES THE SAME VALUE (its own `team_rule_version`): canonical JSON of the
+    versioned fields (sorted keys, no spaces, ASCII), sha256, first 8 hex characters."""
+    try:
+        if not isinstance(rule, dict):
+            return None
+        body = dict(_RULE_VERSION_DEFAULTS)
+        body.update({k: _version_value(rule[k]) for k in RULE_VERSION_FIELDS
+                     if k in rule and rule[k] is not None})
+        raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    except (TypeError, ValueError):
+        return None
+
+
+def _version_value(v):
+    """A whole number written as 500.0 is the rule 500 is: JSON readers that keep no difference
+    (the TypeScript SDK's) must reach the same version. A boolean stays a boolean."""
+    if isinstance(v, float) and not isinstance(v, bool) and v.is_integer():
+        return int(v)
+    if isinstance(v, dict):
+        return {k: _version_value(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_version_value(x) for x in v]
+    return v
+
+
 # What the file is, said in the file: it is committed and read by every teammate, so a reader who
 # has never heard of AgentX learns what made it and where to read about it. Readers look only at
 # `rules`, so these lines change nothing for an older SDK. No SDK version: teammates on
@@ -246,10 +317,11 @@ def _added(r):
 
 def add_team_rule(tools, match, why, *, said=None, owner=None, where_ask_unsupported="warn",
                   path=None, argument=None, hold_at=None, currency=None, currency_field=None,
-                  unit=None, recipient=None, only_in=None):
+                  unit=None, recipient=None, only_in=None, safe_alternative=None):
     """Write one active rule and return it. Raises ValueError, with nothing written, on a rule
     that cannot be stored or a file that cannot be read. `argument` and `hold_at` make it a rule
-    with a number: it holds a call whose argument is at or above the number."""
+    with a number: it holds a call whose argument is at or above the number. `safe_alternative`
+    is the safe way to do it, shown to the agent with the rule (`agentx rule add --instead`)."""
     p = team_rules_path(path)
     rules = read_team_rules(p)
     same = existing_team_rule(tools or [SHELL], match, rules, argument=argument,
@@ -285,6 +357,8 @@ def add_team_rule(tools, match, why, *, said=None, owner=None, where_ask_unsuppo
             rule[key] = value
     if said and str(said).strip():
         rule["said"] = str(said).strip()
+    if safe_alternative is not None:
+        rule["safe_alternative"] = str(safe_alternative).strip()
     rule["owner"] = (str(owner).strip() if owner and str(owner).strip() else None) or _git_user()
     if not rule["owner"]:
         rule.pop("owner")
@@ -1064,6 +1138,7 @@ _USAGE ="""usage: agentx rule add PHRASE [PHRASE ...] --why "REASON" [options]
        agentx rule remove RULE_ID [--yes]
        agentx rule push
        agentx rule pull [--yes]
+       agentx rule export [--to FILE]
 
 Turn a correction you keep repeating into a team rule. Before a call that
 contains every PHRASE, Claude Code asks you first. The rule is saved in
@@ -1072,10 +1147,17 @@ get it too. push sends the file to your gateway (AGENTX_API_KEY), which
 then checks an SDK agent's matching call: it holds it for a person to
 answer, or stops it where nobody can answer a hold. pull takes the changes
 made on your gateway (on the website, or pushed from another copy) into
-the file; push refuses to undo them until you do.
+the file; push refuses to undo them until you do. export writes the
+rules into a file your coding agent reads (--to CLAUDE.md or AGENTS.md),
+between two marker lines, so a later export rewrites only those lines;
+with no --to it prints them, for an agent's system prompt.
 
   --why "REASON"   Required. What you keep telling the agent. Shown when
                    it asks.
+  --instead "WHAT" Optional: the safe way to do it. The agent reads it as
+                   "Safe alternative: WHAT" when the rule stops the call or
+                   a person turns down a held one; Claude Code also shows
+                   it in the question it asks you.
   --tool NAME      Which calls it checks. shell (the default) is a
                    Bash or PowerShell command in Claude Code or Codex.
                    Otherwise a tool's exact name: an SDK agent's
@@ -1115,6 +1197,7 @@ the file; push refuses to undo them until you do.
 
 Examples:
   agentx rule add "run_suites.py" --why "the suites run once, at the end, with my go-ahead"
+  agentx rule add --tool run_sql "DELETE FROM events" --why "events are kept for audits" --instead "run the archive job archive_old_events"
   agentx rule add --tool provision_instances --argument count --hold-at prod=25 --hold-at dev=500 --why "more than a handful of VMs needs a second look"
 """
 
@@ -1253,6 +1336,148 @@ def only_in_words(rule):
         return ""
     return ", when it targets %s%s its environment is unknown" % (
         _joined(only, "or"), ", or" if len(only) > 1 else " or")
+
+
+# ---- telling the agent its rules ---------------------------------------------------------------
+# One rule, one sentence, in the words `agentx rule add` shows the person (`_describe`), ending with
+# the rule's id and version so a record can say which wording the agent was told.
+RULES_BLOCK_TITLE = "Team rules (kept by AgentX):"
+
+
+def _sentence_end(text):
+    """`text` with each control character as a space and spaces stripped, ending with a full stop
+    unless it already ends a sentence. Spaces only, not `str.strip()`: Python strips characters
+    JavaScript's `trim()` keeps (\\x1c-\\x1f, \\x85), so the TypeScript `sentenceEnd` said the same
+    rule in other words. 🔴 MIRROR of `sentenceEnd`."""
+    text = _CONTROL_RE.sub(" ", str(text or "")).strip(" ")
+    return text if not text or text[-1] in ".!?" else text + "."
+
+
+def rule_sentence(rule):
+    """The one line the agent is told for `rule`: what needs a person, why, the safe alternative
+    when the rule names one, then `[id, version VERSION]`, as `agentx rule list` says the version."""
+    parts = ["Ask a person before %s." % _describe(rule), "Why: %s" % _sentence_end(rule["why"])]
+    alt = rule.get("safe_alternative")
+    if isinstance(alt, str) and alt.strip():
+        parts.append("Safe alternative: %s" % _sentence_end(alt))
+    parts.append("[%s, version %s]" % (rule["id"], rule_version(rule)))
+    # ONE LINE, whatever the rule holds: a line break in its why or a phrase (nothing checks those
+    # for one) would start a line of its own in the agent's instructions.
+    # 🔴 MIRROR of the TypeScript `ruleSentence`.
+    return _CONTROL_RE.sub(" ", " ".join(parts))
+
+
+def rules_block(rules):
+    """The block the agent is told: a title line, then one line per active rule, or "" when no rule
+    is active (nothing to tell, and an empty title would read as "there are no rules")."""
+    active = [r for r in rules if r.get("active", True)]
+    if not active:
+        return ""
+    return "\n".join([RULES_BLOCK_TITLE] + ["- " + rule_sentence(r) for r in active])
+
+
+_PROMPT_SAID = set()
+
+
+def _say_once(line):
+    """A line for the developer, on stderr (the program's own output stays its own), once a run."""
+    if line in _PROMPT_SAID:
+        return
+    _PROMPT_SAID.add(line)
+    import sys
+    print("⚠️  [AgentX] %s" % line, file=sys.stderr)
+
+
+# The gateway's answer to GET /v1/rules, kept a minute per (gateway, key): `rules_for_agent()` built
+# per request would otherwise wait up to 3 s on the gateway each time. A rule changed
+# on the gateway reaches the next prompt within the minute.
+_GATEWAY_RULES_TTL = 60.0
+_GATEWAY_RULES_SEEN = {}
+
+
+def _gateway_rules(gateway_url, key):
+    import time
+    now = time.monotonic()
+    seen = _GATEWAY_RULES_SEEN.get((gateway_url, key))
+    if seen and now - seen[0] < _GATEWAY_RULES_TTL:
+        return seen[1]
+    listed = gateway_list(_gateway_view(gateway_url, key))
+    _GATEWAY_RULES_SEEN[(gateway_url, key)] = (now, listed)
+    return listed
+
+
+def rules_in_force(gateway_url=None, key=None, path=None):
+    """(the team rules calls are checked against, where they came from: "gateway" or "file").
+    With a key, the gateway's copy, since with a key the gateway decides; when it cannot be read,
+    or holds no copy, this project's file, and one line on stderr says so. The gateway's answer is
+    kept a minute (`_gateway_rules`). Raises ValueError for a file that exists and cannot be read,
+    as `read_team_rules` does."""
+    from .envfile import resolve_api_key
+    local = read_team_rules(path)
+    key = key if key is not None else resolve_api_key()
+    if not key:
+        return local, "file"
+    if gateway_url is None:
+        from .client import AgentXClient
+        gateway_url = AgentXClient().gateway_url
+    listed = _gateway_rules(gateway_url, key)
+    if listed is None:
+        _say_once("Could not read your gateway's team rules, so the agent is told the ones in %s "
+                  "instead. Your gateway checks calls against its own copy: agentx rule list "
+                  "shows whether the two match." % team_rules_path(path))
+        return local, "file"
+    if team_rules_fingerprint(listed) != team_rules_fingerprint(local):
+        _say_once("Your gateway's team rules differ from %s. The agent is told the gateway's, "
+                  "since those are the ones it checks calls against; agentx rule pull copies them "
+                  "into the file." % team_rules_path(path))
+    return listed, "gateway"
+
+
+def rules_for_agent(gateway_url=None, key=None, path=None):
+    """The team rules as text for your agent's instructions (its system prompt): one line per active
+    rule, saying what needs a person, why and the safe alternative, each with its id and version.
+    "" when there is no active rule. With AGENTX_API_KEY set, the gateway's copy (it decides).
+
+    The record of what the agent was told is written only inside `agentx_sdk.turn()`: there, each
+    turn's record says which rules the agent was told. Called outside a turn (at import, or
+    between turns), the text is the same and nothing is recorded.
+
+    Never raises: a rules file that cannot be read gives "" and one line on stderr, so a broken
+    file never stops your agent from starting. The one exception is AGENTX_REQUIRE_CALL_KEY: with
+    it set and no key passed, a call outside any use_key() raises AgentXKeyError, as a protected
+    call does, rather than telling a customer's agent the rules of the process's own key."""
+    if key is None:
+        from .envfile import check_call_key
+        check_call_key("rules_for_agent()")
+    try:
+        rules, _source = rules_in_force(gateway_url, key, path)
+    except Exception as err:
+        _say_once("Could not read the team rules (%s), so the agent is told none." % err)
+        return ""
+    text = rules_block(rules)
+    if text:
+        _record_handed([(r["id"], rule_version(r)) for r in rules if r.get("active", True)])
+    return text
+
+
+def _record_handed(told):
+    """Write `told` ([(rule id, version)]) to the record of what the agent was told, ids and
+    versions only, when a task (`agentx_sdk.task()`) is running in this context; otherwise nothing.
+    Handed to the developer's code, so `exact`; passing it to the model is theirs.
+
+    🔴 ONLY INSIDE A TASK, AND NO SESSION IS STARTED HERE. A session started here was inherited by
+    every later request of an async server (one strike count, one user's stop told to another);
+    replaying an earlier hand-over into later sessions credited them with rules that were not in
+    their prompt (an older version after a rebuild, another request's rules); and a row filed under
+    a session with no turn (a prompt built between tasks, or after a warm-up call) read as told "at
+    the start of the session" when it was not. Inside a task the turn is known, so the record never
+    says an agent was told rules it was not, or when it was not. Never raises."""
+    try:
+        from . import db, runs
+        if runs.current_run():
+            db.record_rule_exposure(told, "system_prompt")
+    except Exception:
+        pass
 
 
 def _sdk_tools_seen(limit=5):
@@ -1410,10 +1635,14 @@ def _print_rule(r, view, local_uses=True):
     if team:
         _print_wrapped(team)
     print("    why: %s" % r["why"])
+    alt = r.get("safe_alternative")
+    if isinstance(alt, str) and alt.strip():
+        print("    safe alternative: %s" % alt.strip())
     if r.get("said"):
         print("    you said: \"%s\"" % r["said"])
-    print("    %s on %s (id %s)" % (_added(r),
-                                          _local_date(r.get("added_at")), r["id"]))
+    # The version: what a record of what the agent was told names, so a person can match the two.
+    print("    %s on %s (id %s, version %s)" % (_added(r), _local_date(r.get("added_at")), r["id"],
+                                                rule_version(r)))
 
 
 def _pulled_here(gateway_url, key):
@@ -1861,9 +2090,250 @@ def _pull(gateway_url, api_key, admin_key, assume_yes):
     return 0
 
 
+# ---- agentx rule export: the rules block in a file the coding agent reads ----------------------
+# The block sits between two HTML comments, which Markdown shows as nothing, so a re-export
+# replaces what lies between them and leaves every other line of the file as the person wrote it.
+EXPORT_HEADING = "## Team rules (kept by AgentX: agentx rule export)"
+EXPORT_END = "<!-- agentx:rules end -->"
+_EXPORT_BEGIN_RE = re.compile(r"^\s*<!--\s*agentx:rules\s+begin\b")
+_EXPORT_END_RE = re.compile(r"^\s*<!--\s*agentx:rules\s+end\s*-->\s*$")
+_EXPORTED_RE = re.compile(r"\s+exported=\S+")
+_NO_RULES_LINE = "No team rule is in force."
+
+
+def export_block(rules, exported):
+    """The lines written into a file for `rules` (the active ones): a begin line naming the set's
+    version, the day and each rule's id and version, the heading, one line per rule, the end line.
+    With no active rule the block says so, so a re-export after the last rule went never leaves
+    an old rule standing in the file."""
+    active = [r for r in rules if r.get("active", True)]
+    ids = ",".join("%s:%s" % (r["id"], rule_version(r)) for r in active)
+    begin = "<!-- agentx:rules begin version=%s exported=%s%s -->" % (
+        team_rules_fingerprint(active), exported, " ids=%s" % ids if ids else "")
+    body = ["- " + rule_sentence(r) for r in active] or [_NO_RULES_LINE]
+    return [begin, EXPORT_HEADING] + body + [EXPORT_END]
+
+
+def _find_export_block(lines, shown):
+    """(begin index, end index) of the one block in `lines`, or None when there is none. Raises
+    ValueError naming the line for two blocks, a begin with no end, or an end with no begin:
+    replacing a guess could delete the person's own lines."""
+    begins = [i for i, l in enumerate(lines) if _EXPORT_BEGIN_RE.match(l)]
+    ends = [i for i, l in enumerate(lines) if _EXPORT_END_RE.match(l)]
+    if not begins and not ends:
+        return None
+    if len(begins) > 1:
+        raise ValueError("%s has two AgentX rules blocks (they start on lines %d and %d). Delete "
+                         "one, then export again." % (shown, begins[0] + 1, begins[1] + 1))
+    if len(ends) > 1:
+        raise ValueError("%s has two lines ending an AgentX rules block (lines %d and %d). Delete "
+                         "one, then export again." % (shown, ends[0] + 1, ends[1] + 1))
+    if not ends:
+        raise ValueError("%s has an AgentX rules block that starts on line %d and never ends. Add "
+                         "the line %s where it ends, or delete the block, then export again."
+                         % (shown, begins[0] + 1, EXPORT_END))
+    if not begins or ends[0] < begins[0]:
+        raise ValueError("%s line %d ends an AgentX rules block that never started. Delete that "
+                         "line, then export again." % (shown, ends[0] + 1))
+    return begins[0], ends[0]
+
+
+def write_export(path, rules, exported):
+    """Write the block for `rules` into the file at `path`: in place of the one already there, else
+    at the end (a new file holds only the block). Returns "new", "added", "replaced" or "same"
+    (the block there already says this: nothing is written, so re-exporting unchanged rules
+    never touches a committed file). Raises ValueError for a file it must not change, saying why.
+    Written via a temp file and rename, as `_write` does, to the file a symbolic link points at
+    (AGENTS.md linked to CLAUDE.md is a common setup: replacing the link made it a file of its own,
+    and CLAUDE.md never got the rules); a hard-linked file is refused (below). The person's lines
+    are kept byte for byte: the
+    file is split at "\\n" only, each line keeping its own "\\r" (`str.splitlines` also breaks at
+    form feeds and U+2028, and one CRLF made every line CRLF). A UTF-8 byte order
+    mark is kept."""
+    import codecs
+    shown, path = path, os.path.realpath(path)        # named as the person named it
+    if os.path.isdir(path):
+        raise ValueError("%s is a folder. Name a file: --to CLAUDE.md" % shown)
+    existed = os.path.exists(path)
+    if existed and os.stat(path).st_nlink > 1:
+        # A hard link (AGENTS.md and CLAUDE.md as one file, `mklink /H` on Windows): a rename would
+        # split it in two, and a rewrite in place that fails half way can lose the person's file.
+        # Refused, as two blocks are: a symbolic link is followed instead.
+        # Not "paste the printed rules in": those lines carry no begin and end lines, so a later
+        # export would add a second block beside them.
+        raise ValueError("%s is one file under more than one name (a hard link), so it was not "
+                         "changed: rewriting it in place could leave it half written. Make the "
+                         "second name a symbolic link instead, then export again." % shown)
+    block = export_block(rules, exported)
+    raw, bom, text = b"", b"", ""
+    if existed:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        bom = codecs.BOM_UTF8 if raw.startswith(codecs.BOM_UTF8) else b""
+        try:
+            text = raw[len(bom):].decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("%s is not UTF-8 text, so nothing was written to it." % shown)
+    # The block's own lines end as the file's lines mostly do.
+    cr = "\r" if text.count("\r\n") * 2 > text.count("\n") else ""
+    ends = text.endswith("\n")
+    lines = text.split("\n")
+    if ends:
+        lines.pop()                                   # the empty piece after the last "\n"
+    if lines == [""]:
+        lines = []
+    found = _find_export_block(lines, shown)
+    ours = [b + cr for b in block]
+    if found:
+        begin, end = found
+        if ([_EXPORTED_RE.sub("", l).strip() for l in lines[begin:end + 1]]
+                == [_EXPORTED_RE.sub("", l) for l in block]):
+            return "same"
+        lines[begin:end + 1] = ours
+        how = "replaced"
+    elif lines:
+        if not ends:
+            lines[-1] += cr                           # its last line gets its line break
+        if lines[-1].strip():
+            lines.append(cr)
+        lines.extend(ours)
+        how = "added"
+    else:
+        lines = ours
+        how = "added" if existed else "new"
+    out = "\n".join(lines)
+    # A file that ended without a line break keeps doing so when only its middle changed.
+    if how != "replaced" or ends:
+        out += "\n"
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    data = bom + out.encode("utf-8")
+    tmp = path + ".agentx-tmp"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return how
+
+
+_EXPORT_USAGE = "usage: agentx rule export [--to FILE]"
+
+
+def _export_refusal(view, gateway_url, key_name="AGENTX_API_KEY"):
+    """Why nothing was exported with a key set, from `_gateway_view`'s answer. Only what the export
+    knows for certain: the gateway did not answer, answered with a status (a refused key named as
+    the key that was sent, in `agentx rule list`'s words), or sent no copy of its rules (an older
+    gateway, no copy yet, a copy it cannot open, a reply that is not one), with the gateway's own
+    words when it gave any. It names no version it cannot know, and its own words never advise a
+    push, which can undo rules made on the website. The gateway's words are quoted as they came:
+    the gateway knows which case it is in, and advises a push only when its stored copy is damaged
+    (it then holds no rules a push could undo), and "ask again" when its copy could not be opened
+    just now. `key_name` is AGENTX_API_KEY, else AGENTX_ADMIN_KEY."""
+    from .cli import _refused_with_key
+    head = "Nothing was exported: with a key set, the export writes your gateway's team rules, the "
+    head += "ones it checks calls against, and "
+    other = " Or unset the key to export %s instead." % team_rules_path()
+    if view is None:
+        return head + "your gateway at %s did not answer. Try again.%s" % (gateway_url, other)
+    if isinstance(view, int) and not isinstance(view, bool):
+        refused = _refused_with_key(view, key_name)
+        return head + "your gateway at %s answered %d%s.%s%s" % (
+            gateway_url, view, refused, "" if refused else " Try again.", other)
+    # The gateway's own words, when it gave any ("could not be opened just now; ask again"), as they
+    # came: one line, at most 200 characters, control characters as spaces. Nothing added to them.
+    said = view.get("error") if isinstance(view, dict) else None
+    said = _CONTROL_RE.sub(" ", said).strip()[:200] if isinstance(said, str) else ""
+    if not said:
+        return head + "your gateway at %s sent no copy of its team rules.%s" % (gateway_url, other)
+    # A quote that already ends a sentence gets no second full stop after it.
+    return head + "your gateway at %s sent no copy of its team rules. It said: \"%s\"%s%s" % (
+        gateway_url, said, "" if said[-1] in ".!?" else ".", other)
+
+
+def _today():
+    """The day written in the block's begin line, on this machine's clock."""
+    import datetime
+    return datetime.date.today().isoformat()
+
+
+def _export(args, gateway_url, read_key, key_name="AGENTX_API_KEY"):
+    """`agentx rule export [--to FILE]`. With a key, the gateway's copy (it decides calls), else this
+    project's file. With no --to, or `--to -`: the rules as text for a system prompt on stdout,
+    every other line on stderr, so the output can be piped whole."""
+    import sys
+    to = None
+    if args:
+        if len(args) != 2 or args[0] != "--to" or not args[1].strip():
+            # Not on stdout: `agentx rule export > rules.txt` would put it in a prompt.
+            print(_EXPORT_USAGE, file=sys.stderr)
+            return 1
+        to = None if args[1] == "-" else args[1]
+    # With no file, stdout is the rules alone: every other line goes to stderr, errors included.
+    note = _say if to else (lambda text: print("   " + text, file=sys.stderr))
+    try:
+        local = read_team_rules()
+    except ValueError as err:
+        note("Nothing was exported: %s" % err)
+        if team_rules_state() == "damaged":
+            note("Fix the file by hand (a merge conflict leaves <<<<<<< lines in it), or put back "
+                 "the copy git has: git restore %s" % team_rules_path())
+        return 1
+    rules, source = local, str(team_rules_path())
+    if read_key and gateway_url:
+        view = _gateway_view(gateway_url, read_key)
+        listed = gateway_list(view)
+        if listed is None:
+            note(_export_refusal(view, gateway_url, key_name))
+            return 1
+        if team_rules_fingerprint(listed) != team_rules_fingerprint(local):
+            note("Your gateway's team rules differ from %s. Exported the gateway's, since those "
+                 "are the ones it checks calls against; agentx rule pull copies them into the "
+                 "file." % team_rules_path())
+        rules, source = listed, "your gateway at %s" % gateway_url
+    active = [r for r in rules if r.get("active", True)]
+    if not to:
+        if active:
+            print(rules_block(active))
+        else:
+            note("No team rule is in force in %s, so there is nothing to tell the agent." % source)
+        return 0
+    try:
+        how = write_export(to, active, _today())
+    except ValueError as err:
+        _say(str(err))
+        return 1
+    except OSError as err:
+        _say("Could not write %s (%s)." % (to, err.strerror or err))
+        return 1
+    what = ("your %d team rules" % len(active) if len(active) > 1 else
+            "your team rule" if active else "a line saying no team rule is in force")
+    if how == "same":
+        _say("%s already holds %s. Nothing changed." % (
+            to, what if active else "the line saying no team rule is in force"))
+        return 0
+    _say({"new": "Wrote %s with %s." % (to, what),
+          "added": "Added %s to the end of %s." % (what, to),
+          "replaced": "Replaced the team rules in %s with %s." % (to, what)}[how])
+    if active:
+        # Only the files a coding agent reads say that one reads them (not a notes.md).
+        reads = os.path.basename(to).upper() in ("CLAUDE.MD", "AGENTS.MD")
+        _say("%sAfter a rule changes, export again: only the lines from <!-- agentx:rules begin --> "
+             "to %s are rewritten." % ("Your coding agent reads the rules from its next session. "
+                                       if reads else "", EXPORT_END))
+    return 0
+
+
 def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=None):
-    """`agentx rule add | list | remove | push`. Returns an exit code. The gateway address and
-    keys are the CLI's (`agentx` resolves them); without a key, nothing here calls a gateway."""
+    """`agentx rule add | list | remove | push | pull | export`. Returns an exit code. The gateway
+    address and keys are the CLI's (`agentx` resolves them); without a key, nothing here calls a
+    gateway."""
     args = list(args or [])
     if not args or args[0] in ("-h", "--help", "help"):
         print(_USAGE)
@@ -1871,12 +2341,14 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
     assume_yes = "--yes" in args
     args = [a for a in args if a != "--yes"]
     sub, args = args[0], args[1:]
-    if sub not in ("add", "list", "remove", "push", "pull"):
+    if sub not in ("add", "list", "remove", "push", "pull", "export"):
         print(_USAGE)
         return 1
     read_key = api_key or admin_key                   # either key reads the gateway's copy
     key_name = "AGENTX_API_KEY" if api_key else "AGENTX_ADMIN_KEY"
     try:
+        if sub == "export":
+            return _export(args, gateway_url, read_key, key_name)
         if sub == "push":
             if args:
                 print(_USAGE)
@@ -1973,12 +2445,12 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             return 0
 
         phrases, tools, why, said, stop = [], [], None, None, False
-        argument, hold_ats, money, only_in = None, [], {}, []
+        argument, hold_ats, money, only_in, instead = None, [], {}, [], None
         i = 0
         while i < len(args):
             a = args[i]
             if a in ("--why", "--said", "--tool", "--argument", "--hold-at", "--currency",
-                     "--currency-field", "--unit", "--recipient", "--only-in"):
+                     "--currency-field", "--unit", "--recipient", "--only-in", "--instead"):
                 if i + 1 >= len(args):
                     print(_USAGE)
                     return 1
@@ -1987,6 +2459,8 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                     why = value
                 elif a == "--said":
                     said = value
+                elif a == "--instead":
+                    instead = value
                 elif a == "--argument":
                     argument = value
                 elif a == "--hold-at":
@@ -2013,10 +2487,17 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                   % bad[0])
             return 1
         only_in = list(dict.fromkeys(only_in))
+        if instead is not None:
+            problem = safe_alternative_problem(instead)
+            if problem:
+                print("--instead %s. Say the safe way to do it on one line, for example:" % problem)
+                print("  --instead \"run the archive job archive_old_events\"")
+                return 1
+            instead = instead.strip()
         if argument is not None or hold_ats or money:
             return _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop,
                                     assume_yes, gateway_url, read_key, money=money,
-                                    only_in=only_in)
+                                    only_in=only_in, instead=instead)
         if not phrases or not why:
             # Say what is missing; the whole help hid it (copy pass).
             print("A team rule needs the words to look for and a reason, for example:")
@@ -2110,13 +2591,15 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             else:
                 lines.append("In Codex, which cannot ask, you see a warning and the call runs.")
         lines += _only_in_lines(only_in, preview["tools"])
+        lines += _instead_lines(instead)
         # Before the person's yes, so they can answer no and add the tool's name instead.
         lines += _sdk_tools_hint(preview["tools"])
         if not _confirm(lines, assume_yes):
             return 1
         _agree_before_a_change(gateway_url, read_key)
         rule = add_team_rule(tools or [SHELL], phrases, why, said=said,
-                             where_ask_unsupported="stop" if stop else "warn", only_in=only_in)
+                             where_ask_unsupported="stop" if stop else "warn", only_in=only_in,
+                             safe_alternative=instead)
         _say("Added %s, saved in %s. To remove it: agentx rule remove %s"
              % (rule["id"], team_rules_path(), rule["id"]))
         _say("Added by: %s" % (rule["owner"] + " (your git name)" if rule.get("owner")
@@ -2267,8 +2750,15 @@ def _money_options(money):
     return out
 
 
+def _instead_lines(instead):
+    """The confirm screen's line for `--instead`, in the words the agent reads it with."""
+    if not instead:
+        return []
+    return ["Safe alternative: %s" % instead]
+
+
 def _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop, assume_yes,
-                     gateway_url, read_key, money=None, only_in=None):
+                     gateway_url, read_key, money=None, only_in=None, instead=None):
     """`agentx rule add --tool T --argument A --hold-at N`: a rule that holds a call whose
     argument is at or above a number, one number or one per environment; with `--currency`, a
     money rule, which also replaces the gateway's default money limit for the tool. Its screen
@@ -2337,6 +2827,7 @@ def _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop, assume
               "Why: %s" % why,
               "The hosted gateway checks it once you send it with agentx rule push; the SDK on "
               "its own does not check team rules."]
+    lines += _instead_lines(instead)
     sdk_only = tool in set(_sdk_tools_seen(limit=1000))
     if not sdk_only:
         # The hook reads a number rule on an MCP tool of this name too (review: the screen said
@@ -2350,7 +2841,8 @@ def _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop, assume
     _agree_before_a_change(gateway_url, read_key)
     rule = add_team_rule(tools, match, why, said=said,
                          where_ask_unsupported="stop" if stop else "warn",
-                         argument=argument, hold_at=hold_at, only_in=only_in, **money)
+                         argument=argument, hold_at=hold_at, only_in=only_in,
+                         safe_alternative=instead, **money)
     _say("Added %s, saved in %s. To remove it: agentx rule remove %s"
          % (rule["id"], team_rules_path(), rule["id"]))
     _say("Commit the file, and teammates get the same rule.")
@@ -2386,6 +2878,11 @@ def reason_text(rule, hosted=False):
     shown = shown_phrases(rule)
     if shown:
         text += " This call contains %s." % _joined(('"%s"' % m for m in shown), "and")
+    # The words a gateway stop ends with too (the SDKs render its `safe_path` so), and the agent's
+    # rules list (`rule_sentence`).
+    alt = rule.get("safe_alternative")
+    if isinstance(alt, str) and alt.strip():
+        text += " Safe alternative: %s" % _sentence_end(alt)
     env_said = environment_says(rule)
     text += env_said
     if env_said:

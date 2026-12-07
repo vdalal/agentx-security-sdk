@@ -65,7 +65,7 @@ from . import runs as runs_module
 from . import _hook_note
 from . import flow as _flow
 from . import pulse
-from .envfile import resolve_api_key
+from .envfile import resolve_api_key, check_call_key
 from .overrides import get_active_override, review_backlog_size, _anchored_root
 
 # ---------------------------------------------------------------- policy file location
@@ -2022,10 +2022,49 @@ _DEFAULT_BLOCK_INSTRUCTION = (
 )
 
 
+def _record_team_rule_stop(reply):
+    """When a gateway stop came from a team rule, write the rule's id and version to the record of
+    what the agent was told (`db.record_rule_exposure`, route `stop`). Only a stop the agent reads:
+    a hold is not, since the call waits and the agent sees nothing until a person answers. Never
+    raises."""
+    try:
+        if not isinstance(reply, dict) or reply.get("detection_layer") != "team_rule":
+            return
+        if reply.get("status") == "ESCALATED":
+            return
+        rid = reply.get("policy_id")
+        if isinstance(rid, str) and rid:
+            from . import db
+            db.record_rule_exposure([(rid, reply.get("rule_version"))], "stop")
+    except Exception:
+        pass
+
+
+def _with_safe_alternative(instruction, safe_path=None):
+    """What the agent reads when its held call is denied or dismissed: `instruction`, then, when the
+    rule names the safe way to do it (a team rule's `safe_alternative`, sent by the gateway as
+    `safe_path` on the hold), that alternative in the words a stop uses. The TypeScript SDK says the
+    same (`withSafeAlternative`). Ends with a full stop, as the rule's line and a stop do."""
+    if isinstance(safe_path, str) and _end_sentence(safe_path):
+        return "%s Safe alternative: %s" % (instruction, _end_sentence(safe_path))
+    return instruction
+
+
+def _end_sentence(text):
+    """`text` with spaces, tabs and line ends stripped (not `str.strip()`, which keeps characters
+    JavaScript's `trim()` drops and drops others it keeps), ending with a full stop unless it ends
+    a sentence already; "" for none. 🔴 MIRROR of the TypeScript `endSentence` (protect.ts)."""
+    text = str(text or "").strip(" \t\r\n")
+    return text if not text or text[-1] in ".!?" else text + "."
+
+
 def _format_block_payload(policy_name, receipt_id, challenge_text, safe_path=None,
                           instruction=None):
-    """Assemble the canonical model-facing block string from its raw parts."""
-    safe_hint = f" Safe alternative: {safe_path}" if safe_path else ""
+    """Assemble the canonical model-facing block string from its raw parts. The safe alternative
+    ends with a full stop (a team rule's comes from the gateway without one), so the next words,
+    "System Instruction:", never run on from it."""
+    # A blank one (an org override of only spaces) gives no label with nothing after it.
+    safe_hint = f" Safe alternative: {_end_sentence(safe_path)}" if _end_sentence(safe_path) else ""
     instr = instruction or _DEFAULT_BLOCK_INSTRUCTION
     return (
         f"🚨 [AgentX Security Block] | policy: '{policy_name}' | receipt_id: '{receipt_id}' | "
@@ -2076,7 +2115,7 @@ _session_stats = {
     "unmeasured_challenges": set(),    # (trace, tool) pairs whose retry could not be judged
     "challenge_episodes": 0,           # total policy-challenge episodes this session (rate denominator)
     "looped_traces": set(),            # runs whose runaway loop tripped a local breaker (the "looped" bucket)
-    "consecutive_strikes": {},         # <-- Tracks repeated failures per tool function name
+    "consecutive_strikes": {},         # <-- Repeated failures per (trace_id, tool): _adopt_strike_trace
     "circuit_breakers_tripped": 0,     # <-- Stable initialization key preserved
     "human_escalations": 0,            # <-- SURGICAL REFACTOR: Local tracker variable added
     "held_not_approved": 0,            # <-- Calls held for a person and not approved (HELD rows); counted by _record_not_run
@@ -2245,25 +2284,27 @@ def _reset_locked(stats):
             stats[key] = _copy.deepcopy(default)
     return stats
 
-# Per-tool ownership of the live strike run. Maps func_name -> the trace_id whose
-# blocked-retry run currently owns that tool's `consecutive_strikes` counter.
+# The traces that own a strike run, oldest first: trace_id -> the strike keys it has touched.
 #
 # Scope after issue #80: the gateway now OWNS the online strike count + the Path B
 # decision (per-trace _STRIKE_TRACKER), so `consecutive_strikes` is the SDK's LOCAL
 # fallback for the block classes the gateway never sees — fail-closed blocks while
 # the gateway is unreachable, AND Layer-0 keyword-shield blocks (which short-circuit
-# before any gateway round-trip, online or offline). This map still matters: the counter is
-# process-global and keyed by tool name alone, so without it one offline session's
-# blocked retries would carry over and trip the offline breaker on the NEXT
-# session's first (possibly benign) call on the same tool (the blind-eval "Circuit
-# Breaker" false positive, fixed in PR #79). We reset a tool's strikes the moment a
-# DIFFERENT trace_id calls it, so every new session starts every tool at zero. A
-# tool whose owner is unset is adopted by the current trace WITHOUT a reset, so the
-# very first call and pre-seeded test state behave exactly as before.
-# Scope note: this isolates by trace CHANGE, not concurrent interleaving — two live
-# traces alternating calls to one tool in a single process is out of scope (the
-# gateway's per-trace no-progress-loop breaker, Path C, still covers a repeat loop).
+# before any gateway round-trip, online or offline).
+#
+# `consecutive_strikes` is keyed by (trace_id, tool), so every run starts every tool at zero
+# (the blind-eval "Circuit Breaker" false positive, PR #79, where one offline session's
+# blocked retries tripped the next session's first call) AND two live runs on one tool keep
+# their own counts. It used to be keyed by tool alone and reset whenever a DIFFERENT trace
+# called the tool; interleaved traces were documented as out of scope. With a key per call
+# (use_key) they are the normal case: customers alternating on one tool kept resetting each
+# other's strikes, so the breaker never tripped.
+#
+# Bounded: past _STRIKE_TRACES_MAX traces the oldest trace's counts are dropped, so a process
+# that serves customers for weeks does not grow without end. A dropped trace is one that has not
+# called a protected tool for the longest; if it comes back, its strikes start again at zero.
 _strike_owner = {}
+_STRIKE_TRACES_MAX = 1024
 
 # Guards the once-per-process protection-streak record in _print_agentx_summary
 # (which is both atexit-registered and a documented manual call), so a manual +
@@ -2328,21 +2369,49 @@ def _incr(key, n=1):
 def _incr_strike(func_name, n=1):
     """Thread-safe increment of the per-tool offline strike counter."""
     with _stats_lock:
-        _session_stats["consecutive_strikes"][func_name] += n
+        strikes = _session_stats["consecutive_strikes"]
+        # .get: the key's trace may have been dropped as the oldest since this call adopted it.
+        strikes[func_name] = strikes.get(func_name, 0) + n
 
 
 def _adopt_strike_trace(func_name, trace_id):
-    """Scope the per-tool offline-strike counter to the live trace, atomically.
-    Reset the count when a DIFFERENT trace takes over the tool (so a prior session's
-    blocked-retry run can't trip the breaker on this one), adopt an unset owner
-    WITHOUT a reset (first-call / pre-seeded behaviour), and ensure the key exists.
-    Done under the lock so the reset can't race a concurrent `_incr_strike`."""
+    """-> this run's strike key for the tool, (trace_id, func_name), with its count in place.
+
+    Every later read and write of the call's strikes uses the returned key, so a run's count is
+    its own however other runs interleave on the tool. Marks the trace as the newest, and drops
+    the oldest trace's counts past _STRIKE_TRACES_MAX. Under the lock, so an eviction can't race
+    a concurrent `_incr_strike`."""
+    key = (trace_id, func_name)
     with _stats_lock:
-        prev = _strike_owner.get(func_name)
-        if prev and prev != trace_id:
-            _session_stats["consecutive_strikes"][func_name] = 0
-        _strike_owner[func_name] = trace_id
-        _session_stats["consecutive_strikes"].setdefault(func_name, 0)
+        strikes = _session_stats["consecutive_strikes"]
+        keys = _strike_owner.pop(trace_id, None)
+        if keys is None:
+            keys = set()
+        keys.add(key)
+        _strike_owner[trace_id] = keys          # re-inserted: now the newest
+        strikes.setdefault(key, 0)
+        while len(_strike_owner) > _STRIKE_TRACES_MAX:
+            oldest = next(iter(_strike_owner))
+            for old_key in _strike_owner.pop(oldest):
+                strikes.pop(old_key, None)
+    return key
+
+
+def _strike_count(func_name, trace_id=None):
+    """The strike count of `func_name` in `trace_id` (default: this context's trace). Test support,
+    and a read for anything that reports one run's strikes."""
+    if trace_id is None:
+        trace_id = trace_id_var.get()
+    with _stats_lock:
+        return _session_stats["consecutive_strikes"].get((trace_id, func_name), 0)
+
+
+def _seed_strikes(func_name, n):
+    """Test support: set `func_name`'s strikes in this context's run to `n`, starting a run when
+    there is none, so the next protected call here sees them."""
+    key = _adopt_strike_trace(func_name, trace_id_var.get() or start_secure_session())
+    with _stats_lock:
+        _session_stats["consecutive_strikes"][key] = n
 
 
 def _reset_strike(func_name):
@@ -2350,7 +2419,9 @@ def _reset_strike(func_name):
     ALLOW or a fail-open execution (the trace made progress) — so the reset can't
     race a concurrent locked increment and be lost."""
     with _stats_lock:
-        _session_stats["consecutive_strikes"][func_name] = 0
+        strikes = _session_stats["consecutive_strikes"]
+        if func_name in strikes:        # a dropped trace's key is not brought back as a zero
+            strikes[func_name] = 0
 
 
 def _table_copies_for(trace_id):
@@ -2637,17 +2708,18 @@ def _get_async_executor():
 
 
 def reset_strike_state():
-    """Clear all circuit-breaker strike counters and their per-tool trace ownership.
+    """Clear all circuit-breaker strike counters and the traces that own them.
 
     Call this between independent agent sessions/tasks that share one process — e.g.
     an eval or batch harness looping over tasks — so one session's blocked-retry run
     can never trip the breaker on the next session's first call. The SDK already
-    auto-resets a tool's strikes when the active trace_id changes (see the protect
-    wrapper); this is the explicit, belt-and-suspenders reset for harness code that
-    wants a guaranteed clean slate regardless of trace handling. Cumulative summary
-    counters (intercepts, critical blocks, recoveries, …) are left intact."""
-    _session_stats["consecutive_strikes"].clear()
-    _strike_owner.clear()
+    keeps each trace's strikes apart (they are keyed by trace and tool); this is the
+    explicit, belt-and-suspenders reset for harness code that wants a guaranteed clean
+    slate regardless of trace handling. Cumulative summary counters (intercepts,
+    critical blocks, recoveries, …) are left intact."""
+    with _stats_lock:
+        _session_stats["consecutive_strikes"].clear()
+        _strike_owner.clear()
 
 
 def record_spend(tokens: int = 0, cost_usd: float = 0.0):
@@ -2757,7 +2829,7 @@ def _trip_breaker_if_ceiling(func_name, max_allowed_turns, raise_message, log_me
     # Read the count under the lock for a consistent value, then release BEFORE the
     # locked _incr below (no nested acquisition needed on the trip path).
     with _stats_lock:
-        tripped = _session_stats["consecutive_strikes"][func_name] >= max_allowed_turns
+        tripped = _session_stats["consecutive_strikes"].get(func_name, 0) >= max_allowed_turns
     if tripped:
         _incr("circuit_breakers_tripped")
         # Record the trace as "looped" (a terminal non-recovery outcome) for the
@@ -3314,10 +3386,11 @@ def _print_agentx_summary():
             # match was one the developer's own files also stop (`_own_files_also_stop`,
             # `_gateway_can_judge`), which is always decided here. It says only what this line
             # counts. It used to read "nothing matched yet that your gateway can decide", which
-            # was false beside a call the gateway held on its own (a team rule, its judge): the
-            # gateway decides every keyed call, and this line counts only the built-in matches.
-            print(" 🔀 Shield asks gateway:   ON  |  no call matched a built-in check yet, so "
-                  "none was handed over")
+            # was false beside a call the gateway held on its own (a team rule, its judge), and so
+            # was "none was handed over" (that call WAS handed over): this line counts only the
+            # built-in matches, and says so. Worded as the count below, which it is at zero.
+            print(" 🔀 Shield asks gateway:   ON  |  asked about 0 matched calls (this counts "
+                  "built-in matches only)")
         else:
             print(f" 🔀 Shield asks gateway:   ON  |  asked about {_carried} matched call(s), {_answered} answered")
     print("─"*60)
@@ -10503,13 +10576,11 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 # Auto-start a secure telemetry session if uninitialized
                 current_trace_id = start_secure_session()
 
-            # --- STRIKE STATE: SESSION-SCOPED (fixes cross-session leakage) ---
-            # Scope the per-tool strike counter to the live trace: a DIFFERENT trace
-            # taking over the tool zeroes its strikes (a prior session's blocked-retry
-            # run can't trip the breaker here); an unset owner is adopted without a
-            # reset (first-call / pre-seeded behaviour). Done atomically under the lock
-            # so the reset can't race a concurrent increment (#115 finding 3).
-            _adopt_strike_trace(strike_key, current_trace_id)
+            # --- STRIKE STATE: ONE COUNT PER (TRACE, TOOL) ---
+            # From here `strike_key` is this run's own key for the tool, so a prior session's
+            # blocked retries can't trip the breaker here, and a run interleaved with this one
+            # on the same tool (another customer under use_key) keeps its own count.
+            strike_key = _adopt_strike_trace(strike_key, current_trace_id)
 
             # --- ENFORCEMENT LEVEL (posture): audit vs enforce ---
             # Resolved ONCE per call (the per-tool `enforcement=` decorator arg wins,
@@ -10922,8 +10993,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 # REASONING_ENGINE_UNREACHABLE offline fallback (check before the
                 # increment, so it trips on the call AFTER the ceiling is reached).
                 # Placed before the override swap so a halted loop neither delivers
-                # nor counts a reframe. Strikes are already trace-scoped above (see
-                # _strike_owner) and a later gateway ALLOW / fail-open zeroes them,
+                # nor counts a reframe. Strikes are already keyed by (trace, tool) above
+                # (_adopt_strike_trace) and a later gateway ALLOW / fail-open zeroes them,
                 # so only a sustained same-tool block loop trips.
                 # AUDIT posture: record what WOULD have blocked and let it proceed,
                 # taking NONE of the CHALLENGED accounting below (no intercept /
@@ -11736,6 +11807,9 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 policy_name = eval_res.get("policy_triggered", "Unknown Policy")
                 challenge_text = eval_res.get("challenge", "Policy violation detected. Please revise your intent.")
                 returned_receipt_id = eval_res.get("receipt_id", "no-receipt")
+                # A team rule's stop puts the rule's reason in front of the agent: the record of
+                # what the agent was told gets its id and the version the gateway names.
+                _record_team_rule_stop(eval_res)
 
                 # BUILD #2 — org-reframe swap: if this org adopted a task-fitting
                 # reframe for this policy (via `agentx adopt`), deliver it in place of
@@ -11977,7 +12051,10 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                                 print("\n❌ [AgentX SDK] The held call was denied.")
                                 return json.dumps({
                                     "error": "AgentX Human Override Denied",
-                                    "instruction": "This action was denied while it was held. Do not retry it: find an alternative path or fail the task."
+                                    "instruction": _with_safe_alternative(
+                                        "This action was denied while it was held. Do not retry "
+                                        "it: find an alternative path or fail the task.",
+                                        eval_res.get("safe_path"))
                                 })
 
                             # 🔴 DISMISSED IS TERMINAL AT THE GATEWAY AND WAS NOT TERMINAL HERE.
@@ -12011,7 +12088,10 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                                       "without being approved.")
                                 return json.dumps({
                                     "error": "AgentX Human Escalation Dismissed",
-                                    "instruction": "This held action was dismissed without being approved. Treat it as not approved: find an alternative path or fail the task."
+                                    "instruction": _with_safe_alternative(
+                                        "This held action was dismissed without being approved. "
+                                        "Treat it as not approved: find an alternative path or "
+                                        "fail the task.", eval_res.get("safe_path"))
                                 })
                                 
                         elif status_check.status_code == 401:
@@ -12386,6 +12466,9 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             first try (inside `_decide`) runs before this call's own row creates the file, so an
             agent whose only call was the first lost its keys (copy pass render). Once written,
             both tries are a set lookup."""
+            # Before anything is checked, recorded or run: with AGENTX_REQUIRE_CALL_KEY set, a call
+            # outside any use_key() raises here (envfile.py, the four rules of a key per call).
+            check_call_key(_func_name)
             try:
                 return _decide_watched_core(args, kwargs, call_state)
             finally:

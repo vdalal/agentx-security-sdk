@@ -1118,6 +1118,13 @@ def _record(event, project, posture, tool_key, arguments, decision, challenge, r
                          dest_hosts=db._dest_hosts_value(tool_key, arguments), row_cap=row_cap,
                          reversibility=reversibility,
                          dest_domains=db._dest_domains_value(arguments), model=model, **turn)
+        if not team.get("builtin"):
+            # The stop's text is what the agent reads (a deny's reason goes to the agent; an
+            # ask's goes to the person), so the record of what it was told gets the rule.
+            from .team_rules import rule_version
+            db.record_rule_exposure([(team["id"], rule_version(team))], "stop",
+                                    session_id=turn["session_id"] or "",
+                                    turn_id=turn["turn_id"] or "")
     elif decision is None:
         matched = uncompared = None
         try:

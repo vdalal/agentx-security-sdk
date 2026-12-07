@@ -242,6 +242,10 @@ def _coaching_text(decision, tripped, tool_name=None):
         challenge = challenge.rstrip() + "."   # pulled-policy text may lack end punctuation; avoid a run-on
     safe = decision.get("preferred_alternative")
     on_tool = " on '%s'" % tool_name if tool_name else ""
+    if safe:
+        # Ends with a full stop, as the SDK's block does (`decorators._end_sentence`).
+        safe = str(safe).strip(" \t\r\n")
+        safe = safe if not safe or safe[-1] in ".!?" else safe + "."
     safe_hint = " Safe alternative: %s" % safe if safe else ""
     if tripped:
         return (
