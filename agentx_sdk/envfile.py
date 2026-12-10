@@ -7,6 +7,7 @@ cli.py re-exports load_env_file from here for backward compatibility.
 """
 import contextvars
 import os
+import re
 
 
 # 🔴 THE GATEWAY ADDRESS WHEN NOTHING NAMES ONE: `127.0.0.1`, NOT `localhost`. `localhost`
@@ -272,6 +273,44 @@ class AgentXKeyError(Exception):
     AGENTX_REQUIRE_CALL_KEY is set. Not a block: nothing was checked, and the call did not run."""
 
 
+HOSTED_KEY_PREFIX = "agentx_sk_h_"
+_HOSTED_KEY_RE = re.compile(r"agentx_sk_h_[0-9a-f]{64}")     # the shape the hosted gateway accepts
+
+
+def _check_key_shape(value):
+    """Refuse a key that cannot be a key, at the line that passed it, instead of a 401 at the first
+    call deep inside the block. A self-hosted gateway takes any key string (AGENTX_API_KEYS), so
+    only the hosted shape is checked exactly; every key must be one header-safe token. The message
+    never repeats the key."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        raise AgentXKeyError(
+            "use_key() was given a key wrapped in quotes. Pass the key alone: the quotes are "
+            "probably from the file or setting it was read from.")
+    if value.lower().startswith("bearer "):
+        raise AgentXKeyError(
+            "use_key() was given 'Bearer ' and a key. Pass the key alone: the SDK adds 'Bearer '.")
+    if any(ch.isspace() or not (" " < ch <= "~") for ch in value):
+        raise AgentXKeyError(
+            "use_key() was given a key with a space, a line break or a character an HTTP header "
+            "cannot carry. Check this customer's key was copied whole.")
+    # Only a key that LOOKS hosted (the prefix, then hex alone) is held to the hosted shape: a
+    # self-hosted gateway may list a key such as `agentx_sk_h_walk...` in AGENTX_API_KEYS, which is
+    # not hex and is a whole key there (scoped review). Hex of the wrong length or case is a hosted
+    # key copied short, long or upper-cased.
+    rest = value[len(HOSTED_KEY_PREFIX):] if value.startswith(HOSTED_KEY_PREFIX) else None
+    # ... or 64 characters with at most two that are not hex: one typed O for 0, a stray letter
+    # (scoped review 3). A self-hosted key of that exact shape is not one anyone writes.
+    damaged = bool(rest) and len(rest) == 64 and sum(c not in "0123456789abcdefABCDEF" for c in rest) <= 2
+    if rest and (re.fullmatch(r"[0-9a-fA-F]+", rest) or damaged) and not _HOSTED_KEY_RE.fullmatch(value):
+        raise AgentXKeyError(
+            "use_key() was given a hosted key that is not whole: a hosted key is agentx_sk_h_ and "
+            f"64 lower-case hex characters, and this one has {len(rest)} "
+            + ("characters" if not re.fullmatch(r"[0-9a-fA-F]+", rest) else "hex characters")
+            + " after agentx_sk_h_" + (", some of them not 0-9 or a-f" if not re.fullmatch(
+                r"[0-9a-fA-F]+", rest) else "" if rest == rest.lower() else ", some of them upper-case") +
+            ". Check this customer's key was copied whole.")
+
+
 class use_key:
     """Check, keep and hold every protected call inside this block under `key`.
 
@@ -282,8 +321,8 @@ class use_key:
     `contextvars.copy_context().run` to carry it. Use it for keys of one owner: the process's own
     note of the keys it holds reaches each of them.
 
-    The key is checked when use_key() is called, not when the block is entered, so a blank or
-    admin key raises at the line that passed it.
+    The key is checked when use_key() is called, not when the block is entered, so a blank, admin or
+    malformed key raises at the line that passed it.
 
     Each block is its own run (trace): the first protected call inside starts one, and the run
     outside comes back on exit. Without that, one worker thread serving dealers in turn kept one
@@ -304,6 +343,7 @@ class use_key:
                 "use_key() was given an admin key (agentx_sk_a_...). An admin key approves held "
                 "calls, so an agent holding one could approve its own. Pass the customer's agent "
                 "key (agentx_sk_h_...).")
+        _check_key_shape(value)
         self._key = value
 
     def __enter__(self):

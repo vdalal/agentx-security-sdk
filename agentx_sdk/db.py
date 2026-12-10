@@ -4328,6 +4328,15 @@ def get_rule_match_summary(path=None):
             "uncompared_by_id": uncompared_by_id}
 
 
+def _blank_note_of(result_shape):
+    """The blanking mark a call's result shape carries (`blank_note`), else None. Never raises."""
+    try:
+        note = json.loads(result_shape).get("blank_note") if result_shape else None
+        return note if isinstance(note, str) and note else None
+    except Exception:
+        return None
+
+
 def get_call_log(path=None, limit=50, offset=0, include_ours=True):
     """P-92: what the agent did, ONE ROW PER CALL, newest first. Never raises.
 
@@ -4416,13 +4425,14 @@ def get_call_log(path=None, limit=50, offset=0, include_ours=True):
             sql += " LIMIT ? OFFSET ?"
             params = list(_where_params) + [-1 if limit is None else int(limit), int(offset)]
             try:
-                cursor.execute(sql % "dest_hosts", params)
+                cursor.execute(sql % "dest_hosts, result_shape", params)
             except sqlite3.OperationalError:
-                cursor.execute(sql % "NULL", params)
+                cursor.execute(sql % "NULL, NULL", params)
 
             rows = []
             for (ts, tool, status, arg_names, amount, target_class,
-                 policy_name, trace_id, agent_id, policy_id, dest_hosts) in cursor.fetchall():
+                 policy_name, trace_id, agent_id, policy_id, dest_hosts,
+                 result_shape) in cursor.fetchall():
                 rows.append({
                     "ts": ts,
                     "tool": tool,
@@ -4448,6 +4458,9 @@ def get_call_log(path=None, limit=50, offset=0, include_ours=True):
                     # branch whose whole stated class is going around an entry point that
                     # already exists. Equivalent today; that is not the point.
                     "ours": is_our_agent(agent_id),
+                    # The blanking mark (`blank_note` in the result shape): the result had no
+                    # column names, so only SSN and card numbers could be blanked in it.
+                    "blank_note": _blank_note_of(result_shape),
                 })
 
             return {

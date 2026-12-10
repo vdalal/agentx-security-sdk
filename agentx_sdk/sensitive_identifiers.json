@@ -1,0 +1,53 @@
+{
+  "name": "sensitive_identifiers",
+  "_read_me": "The sensitive identifier column names (founder 2026-12-08): stopped when a SELECT returns one by name, blanked by name inside a one-row SELECT * peek. ONE list, read at run time by the gateway (backend/sensitive_identifiers.json), the Python SDK (agentx_sdk/sensitive_identifiers.json) and the TypeScript SDK (ts-sdk/src/sensitive_identifiers.json); this file is the canonical copy and test_sensitive_identifiers_both_doors.py fails unless every copy is byte-identical to it. about_prefixes: a column starting with one is about an identifier, not the identifier (has_passport). Matching: camelCase and separators are normalized, a prefix counts (customer_ssn, c.ssn), a suffix does not (ssn_verified), and a name with no separators counts only when equal to one here with its separators removed. Bare account_number is left out on purpose: it names a customer's account with the business as often as a bank's. fixed_shape_categories: the ones a pattern can find in a result with no column names. whole_name_only: these count only as the whole column name, a table qualifier allowed (sin, c.sin), never with a prefix, because as the end of a name sin is a maths word (lat_sin, angle_sin). The cost: employee_sin and customer_sin are not caught by name. tin and ein are NOT here: payee_tin, vendor_tin and employer_ein are where those numbers live (founder, P9 of the 2026-12-08 preference batch, narrowed after its review).",
+  "columns": [
+    "aba_routing_number",
+    "bank_account",
+    "bank_account_number",
+    "card_no",
+    "card_number",
+    "cc_number",
+    "credit_card",
+    "credit_card_number",
+    "dl_number",
+    "driver_licence",
+    "driver_license",
+    "driver_license_number",
+    "drivers_licence",
+    "drivers_license",
+    "drivers_license_number",
+    "ein",
+    "iban",
+    "itin",
+    "national_id",
+    "national_id_number",
+    "national_insurance_number",
+    "nino",
+    "passport",
+    "passport_no",
+    "passport_number",
+    "routing_number",
+    "sin",
+    "social_security",
+    "social_security_number",
+    "sort_code",
+    "ssn",
+    "tax_id",
+    "tax_id_number",
+    "taxpayer_id",
+    "tin"
+  ],
+  "fixed_shape_categories": [
+    "CREDIT_CARD",
+    "SSN"
+  ],
+  "about_prefixes": [
+    "require_", "requires_", "has_", "have_", "is_", "no_", "not_", "enable_", "enabled_",
+    "disable_", "disabled_", "use_", "uses_", "needs_", "need_", "with_", "without_",
+    "check_", "validate_", "verify_", "expects_", "expect_", "missing_", "rotate_", "rotates_"
+  ],
+  "whole_name_only": [
+    "sin"
+  ]
+}

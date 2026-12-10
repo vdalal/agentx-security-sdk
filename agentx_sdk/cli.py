@@ -1233,7 +1233,7 @@ def execute_status_inspection(gateway_url, api_key, mode="local"):
     print("\n" + "=" * 75)
     print("  ▶ Review what your wrapped tools learned:   agentx insights")
     if cp.startswith("http"):
-        print(f"  ▶ Open the live dashboard:           {cp.rstrip('/')}/dashboard")
+        print(f"  ▶ Open your AgentX page:             {cp.rstrip('/')}/app")
     print("\n  Tune detection sensitivity with AGENTX_NEURAL_THRESHOLD.")
     print("=" * 75)
 
@@ -5021,6 +5021,9 @@ def _audit_json_payload(db_module, opts, inventory=None, log=None):
             "agent_id": row["agent_id"],
             # The sites this call was addressed to, host only; [] when it named none.
             "sites": [h for h in (row.get("dest_hosts") or "").split(",") if h],
+            # Set when this call's result had no column names, so only SSN and card numbers
+            # could be blanked in it; null otherwise.
+            "blank_note": row.get("blank_note"),
             # 🔴 NOT `ours`, WHICH IS UNREADABLE IN THE ONE DOCUMENT DESIGNED TO TRAVEL. A
             # colleague opening `agentx-audit.json` reads `"ours": false` as the SENDER's
             # team, which is the exact opposite of what it says. The human screens cannot be
@@ -5780,6 +5783,9 @@ def _print_call_log(db_module, log, opts):
             # A line of its own, not a column: the table is full at 75, and a site is the
             # one fact that answers "where did this call go" on a stopped or flagged row.
             print(_wrap(row["dest_hosts"].replace(",", ", "), "            site: "))
+        if row.get("blank_note"):
+            # A reviewer's line: identifiers other than SSN and card numbers came back here.
+            print(_wrap(row["blank_note"], "            blanking: "))
 
     print("")
     # 🔴 THE LEGEND COUNTS WHAT IS ON THE PAGE, NOT WHAT IS IN THE LEDGER. `ours_total` is
@@ -15495,13 +15501,19 @@ def main():
 
     env = load_env_file()
 
-    # AGENTX_MODE is the single switch (local | linked | cloud). Mirror the
-    # gateway's resolution so the CLI never disagrees about the active mode.
+    # AGENTX_MODE is the single switch (local | cloud). Mirror the gateway's resolution
+    # so the CLI never disagrees about the active mode. `linked` is
+    # gone: read as `local` for one release, and a CONTROL_PLANE_URL alone no longer
+    # picks a mode. `pull`, `push` and `sync` take the URL directly; they need no mode.
     mode = (os.environ.get("AGENTX_MODE") or env.get("AGENTX_MODE", "")).strip().lower()
-    if mode not in ("local", "linked", "cloud"):
+    if mode == "linked":
+        print(_wrap("AGENTX_MODE=linked is read as local: the linked mode is gone. `agentx pull` "
+                    "and `agentx push` work without it. Set AGENTX_MODE=local to silence this "
+                    "line; a later release refuses linked.", "⚠️  "), file=_chrome)
+        mode = "local"
+    elif mode not in ("local", "cloud"):
         legacy_sync = (os.environ.get("AGENTX_ALLOW_PAYLOAD_SYNC") or env.get("AGENTX_ALLOW_PAYLOAD_SYNC", "false")).strip().lower() == "true"
-        has_cp = bool(os.environ.get("CONTROL_PLANE_URL") or env.get("CONTROL_PLANE_URL"))
-        mode = "cloud" if legacy_sync else ("linked" if has_cp else "local")
+        mode = "cloud" if legacy_sync else "local"
 
     api_key = resolve_api_key(env)
     # Shared with the SDK runtime and with `_gateway_reachable` above; see resolve_env.
@@ -15516,18 +15528,24 @@ def main():
         control_plane_url = "http://localhost:3000"
 
     # The API key is mandatory only when a remote control plane will actually be
-    # contacted (cloud, or linked pointed at a hosted plane). Local/linked-local
-    # run keyless against the sandbox.
+    # contacted: in cloud, or by a command that talks to the plane (pull, push, sync) when
+    # the plane is a hosted one. Before, the second case was "linked pointed at a hosted
+    # plane", for every command; it now follows the command that actually goes there.
+    # Everything else runs keyless against the sandbox.
     remote_plane = any(k in control_plane_url.lower() for k in ("vercel.app", "supabase.co", "agentx-core.com"))
-    if not api_key and (mode == "cloud" or (mode == "linked" and remote_plane)):
+    _plane_command = (sys.argv[1:2] or ["status"])[0].lower() in ("pull", "push", "sync")
+    if not api_key and (mode == "cloud" or (_plane_command and remote_plane)):
         # Same destination as the banner. This is the OTHER thing `main` can put on stdout
         # before a command runs, and it would land inside a document exactly as the banner
         # did -- one branch fixed and its sibling left is the shape this codebase keeps
         # having to re-fix, so both go together.
-        print(f"❌ Error: AGENTX_API_KEY is required for AGENTX_MODE={mode} against a remote control plane.",
-              file=_chrome)
-        print("   Please append your cryptographic key string into your local .env file:", file=_chrome)
-        print("   AGENTX_API_KEY=agentx_sk_test_XXXXX", file=_chrome)
+        if mode == "cloud":
+            print("❌ Error: AGENTX_MODE=cloud needs an AGENTX_API_KEY.", file=_chrome)
+        else:
+            print(_wrap("Error: `agentx %s` talks to %s, which needs an AGENTX_API_KEY."
+                        % ((sys.argv[1:2] or ["status"])[0].lower(), control_plane_url), "❌ ", hang=" "), file=_chrome)
+        print("   Add your key to the .env file in this folder:", file=_chrome)
+        print("   AGENTX_API_KEY=agentx_sk_...", file=_chrome)
         print("=" * 75, file=_chrome)
         sys.exit(1)
 

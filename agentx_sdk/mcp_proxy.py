@@ -2033,6 +2033,35 @@ def _open_results():
         _results_closed = False
 
 
+# Once the wrapped server has died, the proxy ends within this many seconds whatever its
+# end-of-run work is still doing (the queued answers alone are bounded at 5 s below).
+_CHILD_EXIT_BOUND_SECONDS = 8.0
+
+
+def _os_exit_code(rc):
+    """An exit code `os._exit` accepts. A Windows crash status (an NTSTATUS such as 0xC0000005)
+    comes back from Popen as a positive number past a C int, and `os._exit` raises on it instead of
+    exiting, which would leave the process, and the host's pipe, open. Fold it to the signed 32-bit
+    value Windows itself reports."""
+    try:
+        rc = int(rc)
+    except Exception:
+        return 1
+    if -2**31 <= rc < 2**31:
+        return rc
+    if 0 <= rc < 2**32:
+        return rc - 2**32
+    return 1
+
+
+def _hard_exit(rc):
+    """End the process now with `rc`, and with 1 if even that is refused."""
+    try:
+        os._exit(_os_exit_code(rc))
+    except Exception:
+        os._exit(1)
+
+
 def _drain_result_worker(timeout=5.0):
     """At the proxy's end: the answers still queued are written before it exits, for at most
     `timeout` seconds (a locked ledger must not hold the exit; what is left then is not written).
@@ -2846,6 +2875,76 @@ def run_proxy(child_cmd, *, client_in, client_out, session_stats, log=None,
     except Exception:
         pass
 
+    # The host's side ended (its stdin closed): the normal end, handled after the loop below.
+    client_done = threading.Event()
+    # Which side ends the session is decided ONCE, under this lock: the host (its stdin closed
+    # first) or the relay (the server died first, `dying`). When the relay owns the end, the main
+    # thread must not return: interpreter shutdown would run the session-end report a second time.
+    end_lock = threading.Lock()
+    dying = threading.Event()
+    relay_error = []
+    finish_lock = threading.Lock()
+    finished = []
+
+    def _finish_session():
+        """The session's end-of-run work, ONCE, whichever side ends first: the host closing its
+        stdin (the loop below) or the server dying (`_exit_after_child_died`)."""
+        with finish_lock:
+            if finished:
+                return
+            finished.append(True)
+        try:
+            child.stdin.close()
+        except Exception:
+            pass
+        if harvest is not None:
+            _flush_harvest(harvest, log)   # (B): write the session's local, abstract recovery pairs
+            auto_coach(log=log)            # (B): auto-promote the strongest paths into the org-brain
+
+    def _exit_after_child_died():
+        """The server died while the host still holds our stdin open. Closing our stdout
+        (`writer.close`) gives the host EOF ONLY when this process is the one holding the host's
+        pipe. A launcher in between -- `uvx` on every OS, the `agentx-mcp.exe` console-script
+        launcher on Windows -- holds its OWN copy of the pipe and waits for this process to exit,
+        and this process never would: its main thread is blocked reading the host's stdin, which
+        the host keeps open. Measured: no EOF in 40 s through either, so the host sat
+        out its whole connect timeout, the symptom the September fix was for.
+        So the process ends itself: the session's end-of-run work, the queued answers (bounded),
+        the session-end report `main` registered with atexit, then `os._exit` with the server's
+        exit code. A timer started first bounds all of it, the wait for the server and its kill
+        included: a stuck write or a slow kill must not keep the host waiting. If relaying the
+        server's output failed instead, our stdout is already closed, so the session cannot go
+        on either: the reason is said, then the same end."""
+        def _code():
+            rc = child.poll()
+            return 1 if rc is None else rc
+        guard = threading.Timer(_CHILD_EXIT_BOUND_SECONDS, lambda: _hard_exit(_code()))
+        guard.daemon = True
+        guard.start()
+        if relay_error:
+            try:
+                print("[agentx-mcp] Ending the session: relaying the server's output failed (%s)."
+                      % relay_error[0], file=log)
+            except Exception:
+                pass
+        try:
+            child.wait(timeout=5)
+        except Exception:
+            _kill_child_tree(child)
+        try:
+            _finish_session()
+            _drain_result_worker()
+            import atexit
+            atexit._run_exitfuncs()        # `main`'s session-end report; os._exit skips atexit
+        except Exception:
+            pass
+        for _s in (sys.stderr, sys.stdout):
+            try:
+                _s.flush()
+            except Exception:
+                pass
+        _hard_exit(_code())
+
     def _relay():
         try:
             for line in child.stdout:
@@ -2882,11 +2981,17 @@ def run_proxy(child_cmd, *, client_in, client_out, session_stats, log=None,
                 # record link onto its row. The next server message never waits on the ledger.
                 if session_stats.get("_awaiting_result"):
                     _note_tool_result_soon(line, session_stats)
-        except Exception:
-            pass
+        except Exception as err:
+            relay_error.append(err)
         finally:
             if close_client_on_child_exit:
                 writer.close()       # child died -> EOF the client so it doesn't hang
+                with end_lock:
+                    owns_end = not client_done.is_set()
+                    if owns_end:
+                        dying.set()
+                if owns_end:
+                    _exit_after_child_died()   # and end, so a launcher's pipe closes too
 
     _open_results()                  # this run's answers are written (a previous run's drain closed it)
     pump = threading.Thread(target=_relay, daemon=True)
@@ -2898,13 +3003,16 @@ def run_proxy(child_cmd, *, client_in, client_out, session_stats, log=None,
     except Exception as err:
         print("[agentx-mcp] client stream error: %s" % err, file=log)
     finally:
-        try:
-            child.stdin.close()
-        except Exception:
-            pass
-        if harvest is not None:
-            _flush_harvest(harvest, log)   # (B): write the session's local, abstract recovery pairs
-            auto_coach(log=log)            # (B): auto-promote the strongest paths into the org-brain
+        with end_lock:
+            client_done.set()              # before the child's stdin closes: its exit is ours now
+            relay_owns_end = dying.is_set()
+        if relay_owns_end:
+            # The relay is ending the process, session-end report included. Returning from here
+            # would run that report again at interpreter shutdown, so wait for its exit; the
+            # fallback is never reached unless that exit itself was refused.
+            threading.Event().wait(_CHILD_EXIT_BOUND_SECONDS + 5)
+            _hard_exit(1)
+        _finish_session()
 
     try:
         rc = child.wait(timeout=10)

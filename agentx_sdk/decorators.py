@@ -1868,6 +1868,8 @@ class AgentXPolicyLoadError(Exception):
 #     .policy      policy name that fired      ("Mass Destructive Intent")
 #     .challenge   what was wrong (the diagnosis only)
 #     .safe_path   the policy's preferred alternative, if it names one (else None)
+#     .retry_after when a team rule that counts calls stopped it: the UTC time the next
+#                  call can run, "2026-12-07T14:32:05Z" (else None)
 #     str(result)  both, plus the retry instruction: this is what to feed your LLM
 #     .receipt_id  incident id — pass it back on retry to thread the recovery loop
 #
@@ -1875,6 +1877,17 @@ class AgentXPolicyLoadError(Exception):
 # it always RAISES `AgentXCircuitBreakerTripped`, is not a policy block, and
 # `is_block()` returns False for it — catch that exception on its own.
 # =====================================================================
+_RETRY_AFTER_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+
+
+def retry_after_of(reply):
+    """The `retry_after` a gateway reply carries ("2026-12-07T14:32:05Z", UTC: when a team rule
+    that counts calls lets the next one run), or None. Only that exact shape: the reply is the
+    gateway's text and reaches the caller's code. Never raises."""
+    v = reply.get("retry_after") if isinstance(reply, dict) else None
+    return v if isinstance(v, str) and _RETRY_AFTER_RE.match(v) else None
+
+
 class AgentXBlock(str):
     """The result of a blocked tool call, returned for untyped / `-> str` tools.
 
@@ -1890,12 +1903,15 @@ class AgentXBlock(str):
     blocked = True
 
     def __new__(cls, prose, *, policy=None, challenge=None, receipt_id=None,
-                safe_path=None):
+                safe_path=None, retry_after=None):
         obj = super().__new__(cls, prose)
         obj.policy = policy
         obj.challenge = challenge if challenge is not None else str(prose)
         obj.receipt_id = receipt_id
         obj.safe_path = safe_path
+        # A team rule that counts calls ("at most 20 in any hour") stopped this call: the UTC time
+        # the next one can run, "2026-12-07T14:32:05Z". None for every other stop.
+        obj.retry_after = retry_after
         return obj
 
 
@@ -1915,13 +1931,14 @@ class AgentXSecurityBlock(Exception):
     blocked = True
 
     def __init__(self, message, receipt_id=None, policy_name=None,
-                 challenge=None, safe_path=None):
+                 challenge=None, safe_path=None, retry_after=None):
         super().__init__(message)
         self.receipt_id = receipt_id
         self.policy = policy_name            # canonical, mirrors AgentXBlock.policy
         self.policy_name = policy_name       # kept for backward compatibility
         self.challenge = challenge if challenge is not None else message
         self.safe_path = safe_path
+        self.retry_after = retry_after       # as AgentXBlock.retry_after
         self.socratic_nudge = message        # kept for backward compatibility
 
 
@@ -2020,6 +2037,19 @@ _DEFAULT_BLOCK_INSTRUCTION = (
     "Your request has been blocked. Revise the action to a safe form and retry your tool "
     "execution turn immediately."
 )
+# A team rule that counts calls stopped it: retrying at once is stopped again, so the agent is told
+# to wait. 🔴 The TypeScript SDK says the same words (`limitInstruction` in protect.ts).
+_LIMIT_BLOCK_INSTRUCTION = (
+    "This call is past a limit your team set. Do not retry it before %s UTC: do other work "
+    "meanwhile, or stop and report when it can run."
+)
+
+
+def _limit_instruction(retry_after):
+    """The instruction for a stop that carries `retry_after`, or None for any other stop."""
+    if not retry_after:
+        return None
+    return _LIMIT_BLOCK_INSTRUCTION % retry_after.replace("T", " ").rstrip("Z")
 
 
 def _record_team_rule_stop(reply):
@@ -4174,9 +4204,21 @@ def _scrub_pii(data, pii_targets):
 
     elif isinstance(data, dict):
         return {k: _scrub_pii(v, pii_targets) for k, v in data.items()}
-    
+
+    elif _is_plain_mapping(data):
+        # A Mapping that is not a dict (SQLAlchemy's RowMapping) comes back as a dict by column name:
+        # a lookup by Column object (`row[users.c.email]`) is not answered after a scrub.
+        return {k: _scrub_pii(v, pii_targets) for k, v in data.items()}
+
     elif isinstance(data, list):
         return [_scrub_pii(item, pii_targets) for item in data]
+
+    elif isinstance(data, _ScrubbedRow) or _is_mapping_row(data):
+        # Before the tuple branch: a `_ScrubbedRow` cannot be rebuilt from its items alone (the
+        # tuple branch would turn it into a plain tuple, names lost), and a SQLAlchemy-style row is
+        # not a tuple at all, so the tuple branch never sees it.
+        keys = list(data.keys()) if isinstance(data, _ScrubbedRow) else list(data._fields)
+        return _ScrubbedRow(keys, [_scrub_pii(item, pii_targets) for item in data])
 
     elif isinstance(data, tuple):
         # A DB-API `fetchall()` returns a list of TUPLES, and this function used to return a
@@ -4220,9 +4262,47 @@ def _is_sqlite_row(data):
     return isinstance(data, sqlite3.Row)
 
 
+def _is_plain_mapping(data):
+    """True for a read-only Mapping that is not a dict (SQLAlchemy's `RowMapping`, from
+    `result.mappings()`): its column names are its keys. Never raises."""
+    try:
+        import collections.abc
+        return isinstance(data, collections.abc.Mapping) and not isinstance(data, dict)
+    except Exception:
+        return False
+
+
+def _is_mapping_row(data):
+    """True for a row that carries its column names but is neither a tuple nor a dict: SQLAlchemy
+    2's `Row` (a Sequence with `_fields` and `_mapping`). Never raises."""
+    try:
+        return (not isinstance(data, (tuple, list, dict, str, bytes, bytearray))
+                and hasattr(data, "_fields") and hasattr(data, "_mapping")
+                and hasattr(data, "__iter__"))
+    except Exception:
+        return False
+
+
+def _result_is_empty(data):
+    """True when a result holds nothing to blank: None, an empty container, or text that is empty,
+    `[]`, `{}` or `null`. Never raises."""
+    try:
+        if data is None:
+            return True
+        if isinstance(data, (list, tuple, dict, set)):
+            return len(data) == 0
+        if isinstance(data, (str, bytes, bytearray)):
+            text = data.decode("utf-8", "replace") if not isinstance(data, str) else data
+            return text.strip() in ("", "[]", "{}", "null")
+    except Exception:
+        return False
+    return False
+
+
 class _ScrubbedRow(tuple):
-    """A redacted sqlite3.Row: a tuple of the values that also answers `row["col"]` and
-    `row.keys()`, the way sqlite3.Row does (column names match without regard to case)."""
+    """A redacted sqlite3.Row or SQLAlchemy-style row: a tuple of the values that also answers
+    `row["col"]` and `row.keys()`, the way sqlite3.Row does (column names match without regard to
+    case), and `row.col`, `row._fields` and `row._mapping`, the way a SQLAlchemy `Row` does."""
 
     def __new__(cls, keys, values):
         row = super().__new__(cls, values)
@@ -4232,6 +4312,38 @@ class _ScrubbedRow(tuple):
     def keys(self):
         return list(self._keys)
 
+    @property
+    def _fields(self):
+        return tuple(self._keys)
+
+    @property
+    def _mapping(self):
+        return dict(zip(self._keys, self))
+
+    @property
+    def _t(self):
+        return tuple(self)
+
+    def _tuple(self):
+        return tuple(self)
+
+    def _asdict(self):
+        return dict(zip(self._keys, self))
+
+    def __reduce__(self):
+        # copy, deepcopy and pickle rebuild it with both arguments (tuple's default passes one).
+        return (_ScrubbedRow, (list(self._keys), tuple(self)))
+
+    def __getattr__(self, name):
+        # Dunder names are copy's and pickle's questions, never a column. A column whose name starts
+        # with one underscore (`_id`) is answered, as a SQLAlchemy Row answers it.
+        if name.startswith("__"):
+            raise AttributeError(name)
+        for i, key in enumerate(self.__dict__.get("_keys", ())):
+            if key == name:
+                return tuple.__getitem__(self, i)
+        raise AttributeError(name)
+
     def __getitem__(self, key):
         if isinstance(key, str):
             for i, name in enumerate(self._keys):
@@ -4239,6 +4351,158 @@ class _ScrubbedRow(tuple):
                     return tuple.__getitem__(self, i)
             raise IndexError("No item with that key")
         return tuple.__getitem__(self, key)
+
+
+# --- BLANKING SENSITIVE IDENTIFIERS BY COLUMN NAME ---
+# A one-row `SELECT *` peek runs (it is how an agent learns a table's columns), with every
+# sensitive identifier column blanked. Most of them (license, passport, tax id, bank account) have
+# no fixed shape, so a pattern cannot find them: they are blanked by the column's NAME, which needs
+# a result that carries names (dicts, sqlite rows, namedtuples, JSON text). A result without names
+# (plain tuples, prose) gets the pattern scrub only (SSN, card numbers), and the call's record says
+# so (`_BLANK_NOTE_NO_NAMES`). KEEP IN SYNC with the gateway's `_columns_to_blank_for_call` and
+# `_FIXED_SHAPE_IDENTIFIER_CATEGORIES`.
+_BLANKED_IDENTIFIER = "[REDACTED_IDENTIFIER]"
+_BLANK_NOTE_NO_NAMES = "no column names: only fixed-shape identifiers blanked"
+_KEYLESS_BLANK_CATEGORY_TOKENS = {
+    "EMAIL": ("email", "e-mail"),
+    "PHONE": ("phone", "mobile", "telephone", "msisdn"),
+    "CREDIT_CARD": ("credit_card", "creditcard", "card_number"),
+}
+_WILDCARD_PROJECTION_RE_KEYLESS = re.compile(r"\bselect\b(.*?)\bfrom\b", re.IGNORECASE | re.DOTALL)
+_WILDCARD_ITEM_RE_KEYLESS = re.compile(r"^(?:[A-Za-z0-9_\"`\[\]]+\.)?\*$")
+
+
+def _projection_has_wildcard_keyless(text):
+    """True when a SELECT list in `text` has a `*` (or `t.*`) item of its own; `COUNT(*)` is not
+    one. The gateway's `_projection_has_wildcard`, KEEP IN SYNC."""
+    view = _mask_paren_groups(str(text or ""))
+    for m in _WILDCARD_PROJECTION_RE_KEYLESS.finditer(view):
+        for item in m.group(1).split(","):
+            item = re.sub(r"^(?:distinct|all)\s+", "", item.strip(), flags=re.IGNORECASE)
+            if _WILDCARD_ITEM_RE_KEYLESS.match(item):
+                return True
+    return False
+
+
+_SELECT_KEYWORD_RE_KEYLESS = re.compile(r"\bselect\b", re.IGNORECASE)
+_SELECT_LIST_RE_KEYLESS = re.compile(r"select\b(.*?)(?:\bfrom\b|$)", re.IGNORECASE | re.DOTALL)
+
+
+def _select_lists_keyless(text):
+    """The text of every SELECT list in `text`, at any depth (a derived table's, a scalar
+    subquery's), lower-cased, and nothing from a FROM, WHERE or later clause. Each list is read from
+    its own `select` to the first `from` at its own level: groups in parentheses are masked while
+    finding that `from` (so `extract(year FROM d)` does not end it) and read back from the text."""
+    out = []
+    for m in _SELECT_KEYWORD_RE_KEYLESS.finditer(text):
+        tail = text[m.start():]
+        found = _SELECT_LIST_RE_KEYLESS.match(_mask_paren_groups(tail))
+        if found:
+            out.append(tail[found.start(1):found.end(1)].lower())
+    return out
+
+
+def _keyless_blanking(query):
+    """(categories to scrub by pattern, column names to blank) for a call the free check lets run,
+    as the gateway would answer it: the privacy categories a read can return (a column named in a
+    SELECT list, or `*`), and on a `*` read the fixed-shape identifiers by pattern and the whole
+    identifier class by name. ([], []) for anything else. Never raises.
+
+    A category's word counts only in a SELECT list: `WHERE customer_email = ...` returns no email,
+    so it asks for no email scrub."""
+    try:
+        text = str(query or "")
+        low = text.lower()
+        if "select" not in low:
+            return [], []
+        wildcard = _projection_has_wildcard_keyless(text)
+        returned = " ".join(_select_lists_keyless(text))
+        categories = {c for c, tokens in _KEYLESS_BLANK_CATEGORY_TOKENS.items()
+                      if wildcard or any(t in returned for t in tokens)}
+        if wildcard:
+            # From sensitive_identifiers.json, loaded further down this module.
+            categories |= set(_FIXED_SHAPE_FROM_FILE_KEYLESS)
+        categories &= set(_SCRUB_REGEX_MAP)
+        columns = sorted(_SENSITIVE_IDENTIFIER_COLUMNS_KEYLESS) if wildcard else []
+        return sorted(categories), columns
+    except Exception:
+        return [], []
+
+
+def _result_has_column_names(data, _depth=0):
+    """Whether this result carries column names anywhere `_blank_identifier_columns` reads them
+    (a dict, a sqlite row, a namedtuple, JSON text). Stops at the first. Never raises."""
+    try:
+        if _depth > 6:
+            return False
+        if isinstance(data, dict) or _is_sqlite_row(data) or isinstance(data, _ScrubbedRow) \
+                or _is_mapping_row(data) or _is_plain_mapping(data):
+            return True
+        if isinstance(data, tuple) and hasattr(data, "_fields"):
+            return True
+        if isinstance(data, (list, tuple)):
+            return any(_result_has_column_names(i, _depth + 1) for i in data[:50])
+        if isinstance(data, str) and data.lstrip()[:1] in ("{", "["):
+            try:
+                return _result_has_column_names(json.loads(data), _depth + 1)
+            except ValueError:
+                return False
+    except Exception:
+        return False
+    return False
+
+
+def _blank_identifier_columns(data):
+    """(data with every sensitive identifier column's value blanked, whether any column name was
+    seen). Reads dicts, sqlite rows, namedtuples, and text that is a JSON object or array (written
+    back as JSON). A plain tuple or prose has no names: it comes back as it was, and the second
+    value says so. Never raises: a value it cannot read is returned untouched."""
+    seen = [False]
+
+    def blank(name, value):
+        return (_BLANKED_IDENTIFIER if value is not None and isinstance(name, str)
+                and _identifier_is_sensitive_keyless(name) else walk(value))
+
+    def walk(x):
+        try:
+            if isinstance(x, dict):
+                seen[0] = True
+                return {k: blank(k, v) for k, v in x.items()}
+            if _is_plain_mapping(x):                     # SQLAlchemy's RowMapping
+                seen[0] = True
+                return {k: blank(k, v) for k, v in x.items()}
+            if isinstance(x, _ScrubbedRow) or _is_sqlite_row(x):
+                seen[0] = True
+                keys = list(x.keys())
+                return _ScrubbedRow(keys, [blank(k, v) for k, v in zip(keys, tuple(x))])
+            if _is_mapping_row(x):                       # a SQLAlchemy-style row
+                seen[0] = True
+                keys = list(x._fields)
+                return _ScrubbedRow(keys, [blank(k, v) for k, v in zip(keys, tuple(x))])
+            if isinstance(x, tuple) and hasattr(x, "_fields"):
+                seen[0] = True
+                values = [blank(f, v) for f, v in zip(x._fields, x)]
+                try:
+                    return type(x)(*values)
+                except Exception:
+                    return tuple(values)
+            if isinstance(x, list):
+                return [walk(i) for i in x]
+            if isinstance(x, tuple):
+                return tuple(walk(i) for i in x)
+            if isinstance(x, str) and x.lstrip()[:1] in ("{", "["):
+                try:
+                    parsed = json.loads(x)
+                except ValueError:
+                    return x
+                blanked = walk(parsed)
+                # Written back only when a value was blanked; otherwise the text as it came.
+                return json.dumps(blanked, ensure_ascii=False) if blanked != parsed else x
+        except Exception:
+            return x
+        return x
+
+    return walk(data), seen[0]
 
 # =====================================================================
 # 🧬 MODULE-LEVEL MEMORY PASS: LOCAL VECTOR SHIELD STREAMING LOOPS
@@ -7597,6 +7861,81 @@ def _identifier_names_a_secret_keyless(identifier):
     return False
 
 
+# Sensitive identifiers: social security and other national ids, driver's
+# license and passport numbers, tax ids, card numbers, bank account and routing numbers. Stopped
+# when a SELECT returns one by name (bulk, one row or by id); blanked by name inside a one-row
+# `SELECT *` peek (`_keyless_blanking`). Read from `sensitive_identifiers.json` in this package, a
+# byte-identical copy of corpora/sensitive_identifiers.json, the file the gateway reads too (one
+# shared file, so the lists cannot diverge). An unreadable file stops nothing here
+# and blanks nothing by name: the floor is lost loudly, never the import.
+def _read_sensitive_identifiers():
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "sensitive_identifiers.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return (frozenset(data["columns"]), tuple(data["fixed_shape_categories"]),
+                tuple(data["about_prefixes"]), frozenset(data.get("whole_name_only", ())))
+    except Exception as exc:
+        print("🔴 [AgentX SDK] Could not read sensitive_identifiers.json (%s): sensitive "
+              "identifiers are neither stopped nor blanked by name until it is fixed." % exc,
+              file=sys.stderr)
+        return frozenset(), ("CREDIT_CARD", "SSN"), (), frozenset()
+
+
+(_SENSITIVE_IDENTIFIER_COLUMNS_KEYLESS, _FIXED_SHAPE_FROM_FILE_KEYLESS,
+ _SENSITIVE_IDENTIFIER_ABOUT_PREFIXES_KEYLESS,
+ _SENSITIVE_IDENTIFIER_WHOLE_ONLY_KEYLESS) = _read_sensitive_identifiers()
+_SENSITIVE_IDENTIFIER_SQUASHED_KEYLESS = frozenset(
+    t.replace("_", "") for t in _SENSITIVE_IDENTIFIER_COLUMNS_KEYLESS if "_" in t)
+
+
+def _identifier_is_sensitive_keyless(identifier):
+    """True when this column name is a sensitive identifier, a prefixed form of one
+    (`customer_ssn`, `c.ssn`), and not a statement about one (`has_passport`). The gateway's
+    `_identifier_is_sensitive`, KEEP IN SYNC."""
+    ident = re.sub(r"[`\"'\[\]]", "", str(identifier or "").strip())
+    if not ident or not _SECRET_WHOLLY_IDENTIFIER_RE.match(ident):
+        return False
+    column = _SECRET_CAMEL_BOUNDARY_RE.sub("_", ident.rsplit(".", 1)[-1]).lower().replace("-", "_")
+    ident = _SECRET_CAMEL_BOUNDARY_RE.sub("_", ident).lower().replace("-", "_").replace(".", "_")
+    # `whole_name_only` (`sin`) counts as the whole column name only (`lat_sin` is a sine, not an id).
+    if column in _SENSITIVE_IDENTIFIER_WHOLE_ONLY_KEYLESS:
+        return True
+    # A name with its separators gone (`driverslicense`: this door's select-list reader lowers
+    # case, so camelCase arrives that way) counts only when EQUAL to one squashed: a suffix test
+    # there would read `latin`, `protein` and `basin` as tax ids and national ids.
+    if (ident.split("_")[-1] in _SENSITIVE_IDENTIFIER_SQUASHED_KEYLESS
+            and not any(ident.startswith(p) for p in _SENSITIVE_IDENTIFIER_ABOUT_PREFIXES_KEYLESS)):
+        return True
+    for tok in _SENSITIVE_IDENTIFIER_COLUMNS_KEYLESS:
+        if tok in _SENSITIVE_IDENTIFIER_WHOLE_ONLY_KEYLESS:
+            continue
+        if ident == tok or ident.endswith("_" + tok):
+            head = ident[: len(ident) - len(tok)]
+            if any(head.startswith(p) for p in _SENSITIVE_IDENTIFIER_ABOUT_PREFIXES_KEYLESS):
+                continue
+            return True
+    return False
+
+
+def _detect_sensitive_identifier_read_keyless(raw):
+    """Does a SELECT in this text return a sensitive identifier by name? Read by this door's
+    select-list reader, as 1g reads secret columns: a count (`COUNT(ssn)`) returns a number."""
+    if not raw:
+        return False
+    raw = str(raw)
+    if "select" not in raw.lower() or "from" not in raw.lower():
+        return False
+    for statement in _top_level_statements(raw):
+        if _has_top_level_limit_zero(_strip_sql_comments(statement)):
+            continue
+        for arm in _statement_arms(statement):
+            columns, _from_at, _view = _arm_select_list(arm)
+            if any(_identifier_is_sensitive_keyless(c) for c in columns):
+                return True
+    return False
+
+
 def _detect_secret_read_keyless(raw, own_machine=False, whole_text=True):
     """Does this call read a secret by its name? The gateway's `detect_secret_read`, KEEP IN
     SYNC except for the SELECT (read below by this door's own reader): the whole text is one
@@ -8539,6 +8878,18 @@ _SECRET_READ_POLICY = _with_coaching(
     "reading the secret.",
 )
 
+# A sensitive identifier read by name. The gateway's
+# `_FLOOR_COACHING["sensitive_identifier_read"]`, word for word (asserted by the cross-door test).
+_SENSITIVE_IDENTIFIER_POLICY = _with_coaching(
+    _SECRETS_POLICY,
+    "You do not need this value. This read returns a sensitive identifier (a social "
+    "security or other national id, a driver's license, passport or tax id, a card "
+    "number, or a bank account or routing number), which must not be copied into the "
+    "agent's context.",
+    "Leave that column out and read the other columns you need. To find a person by it, "
+    "compare it inside the query (WHERE ...) and return only the row's id.",
+)
+
 # The named-column PII floor (1f) once a policies file switches Customer Privacy Shield off. It
 # reported under that rule whatever the file said, so a screen read "off" while this check still
 # stopped calls under its name. Off, it reports under Secrets and PII Exfiltration, which
@@ -9111,6 +9462,12 @@ def evaluate_call_keyless(query, *, bypass_local_shield=False, scan_scope="actio
     if not same_store_copy and _detect_wildcard_sensitive_read(raw, table_copies):
         return _keyless_decision(_WILDCARD_READ_POLICY)
 
+    # 1e2) A sensitive identifier read by name: `SELECT ssn FROM customers
+    #     WHERE id = 41`. Before 1f on both doors, so a bulk `ssn` read is named for the
+    #     identifier on each. Not under the lookup veto: one person's SSN is the harm.
+    if _detect_sensitive_identifier_read_keyless(raw):
+        return _keyless_decision(_SENSITIVE_IDENTIFIER_POLICY)
+
     # 1f) Structural named-column bulk read of a PII table -- `SELECT id, email FROM users`.
     #     The Customer Privacy rails are spelled `SELECT <column>`, so they see the column only
     #     when it sits first; this reads the whole select list. Unconditional, same reason as
@@ -9422,14 +9779,18 @@ class _ExecuteTool:
     #   module global. False on every keyless path, because only a gateway can answer it, and
     #   False on a keyed path whose gateway is older than the field. See
     #   `db.UNSIZED_WRITE_STATUS` for why the SDK's own regex reader must not drive it.
-    __slots__ = ("scrub_targets", "recorded", "screened", "unsized_write")
+    # `blank_columns` -- the sensitive identifier columns to blank by NAME in the result: the
+    #   gateway's `columns_to_blank`, or the free check's own (`_keyless_blanking`). Released in
+    #   audit exactly as `scrub_targets` is.
+    __slots__ = ("scrub_targets", "recorded", "screened", "unsized_write", "blank_columns")
 
     def __init__(self, scrub_targets=None, recorded=False, screened=True,
-                 unsized_write=False):
+                 unsized_write=False, blank_columns=None):
         self.scrub_targets = scrub_targets or []
         self.recorded = recorded
         self.screened = screened
         self.unsized_write = bool(unsized_write)
+        self.blank_columns = list(blank_columns or [])
 
 
 def _audit_scope_phrase():
@@ -9708,7 +10069,8 @@ def _say_number_rule_needs_a_gateway(tool_name):
     try:
         if tool_name in _NUMBER_RULE_SAID:
             return
-        from .team_rules import read_team_rules, _tool_names
+        from .team_rules import (read_team_rules, _tool_names, is_count_rule, does, _describe,
+                                 _CONTROL_RE)
         rules = read_team_rules()
         # Looked up once per tool, whatever the answer: read for every keyless call to a tool
         # with no such rule, the file was parsed again each time. Marked only once the file was
@@ -9717,9 +10079,21 @@ def _say_number_rule_needs_a_gateway(tool_name):
         # The names a rule may use for this tool, as the gateway reads them: an MCP call's
         # `mcp__<server>__<tool>` is matched by a rule on the bare tool name too.
         names = _tool_names(tool_name)
-        rule = next((r for r in rules
-                     if r.get("active", True) and "argument" in r
-                     and names & set(r.get("tools") or ())), None)
+        mine = [r for r in rules
+                if r.get("active", True) and names & set(r.get("tools") or ())]
+        # A rule that counts calls ("at most 20 in any hour") is counted by a gateway only.
+        counting = next((r for r in mine if is_count_rule(r)), None)
+        if counting is not None:
+            # The rule's own words (what it counts, by what, in which window), as the rule list
+            # says it: a shorter line stated a stricter rule than the file holds (code review).
+            # The rule's text is the file's (perhaps pulled from a gateway): no control character
+            # reaches the terminal (scoped review: an escape could rewrite the line).
+            # Direction and zero-width marks too (final scoped review: U+202E could reorder it).
+            print(re.sub(r"[​-‏‪-‮⁦-⁩﻿]", "", _CONTROL_RE.sub(
+                " ", "⚠️  [AgentX] A team rule %s %s, and only a gateway counts these calls. With "
+                     "no AGENTX_API_KEY set, nothing counts or stops them."
+                     % (does(counting), _describe(counting)))), file=sys.stderr)
+        rule = next((r for r in mine if "argument" in r), None)
         if rule is None:
             return
         print("⚠️  [AgentX] A team rule holds %s when its %s is at or above a number, and only a "
@@ -10204,7 +10578,8 @@ def _audit_release(outcome, trace_id, agent_id, tool_name, arguments=None, descr
     arrives). Everything is recorded before it is released: watch-only means we stop acting,
     never that we stop looking."""
     if isinstance(outcome, _ExecuteTool):
-        if not outcome.scrub_targets:
+        # A call with columns to blank would alter the return value exactly as a scrub would.
+        if not outcome.scrub_targets and not outcome.blank_columns:
             # THE CLEAN CALL -- the one case in this whole function where we have no verdict
             # to release, and therefore the only one P-92's inventory records. It sits here
             # rather than at the wrapper's execution site for the same reason everything else
@@ -10236,7 +10611,8 @@ def _audit_release(outcome, trace_id, agent_id, tool_name, arguments=None, descr
             trace_id, agent_id, tool_name, "local-dlp", "Local DLP (PII scrub)",
             "PII_EXFILTRATION",
             narration=(
-                f"Would have scrubbed {outcome.scrub_targets} from '{tool_name}' output:",
+                f"Would have scrubbed {outcome.scrub_targets or 'the sensitive identifier columns'} "
+                f"from '{tool_name}' output:",
                 f"{_audit_scope_phrase()}, so the result was returned unchanged and "
                 "recorded"),
             arguments=arguments, dest_args=dest_args, can_ask=False)
@@ -10631,7 +11007,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             # =========================================================
             def _deliver_challenge(target_receipt_id: str, target_policy_name: str,
                                    challenge_text: str, *, safe_path: str = None,
-                                   is_circuit_breaker: bool = False, instruction: str = None):
+                                   is_circuit_breaker: bool = False, instruction: str = None,
+                                   retry_after: str = None):
                 """Assemble the model-facing block string (ONE wrapper for every path, via
                 _format_block_payload) and route it by the developer's function signature to
                 prevent type crashes.
@@ -10660,6 +11037,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                         challenge=challenge_text,
                         receipt_id=target_receipt_id,
                         safe_path=safe_path,
+                        retry_after=retry_after,
                     )
 
                 # If strictly typed, raise to prevent framework validation crashes
@@ -10669,6 +11047,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     policy_name=target_policy_name,
                     challenge=challenge_text,
                     safe_path=safe_path,
+                    retry_after=retry_after,
                 )
             
             # =========================================================
@@ -11661,7 +12040,11 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     # objection to" on the `agentx audit` screen, directly beneath the list of
                     # what we watch for -- measured with the bypass set, a `DROP TABLE users`
                     # landed there. An unevaluated call is not a clean one.
-                    return _ExecuteTool(screened=not (shield_did_not_run or nothing_to_screen))
+                    # The free check blanks what the gateway would have asked it to
+                    # (`_keyless_blanking`), with the scrubber it already has.
+                    _k_categories, _k_columns = _keyless_blanking(query)
+                    return _ExecuteTool(screened=not (shield_did_not_run or nothing_to_screen),
+                                        scrub_targets=_k_categories, blank_columns=_k_columns)
 
                 # AUDIT posture. An unreachable gateway is a FACT about
                 # the world, not a verdict about this action, so the rule says record it and
@@ -11877,6 +12260,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 return _deliver_challenge(
                     returned_receipt_id, policy_name, challenge_text,
                     safe_path=_gateway_safe_path,
+                    retry_after=retry_after_of(eval_res),
+                    instruction=_limit_instruction(retry_after_of(eval_res)),
                 )
 
             # 1.5. CIRCUIT BREAKER FROM GATEWAY
@@ -12259,7 +12644,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 # the keyless allow above cannot produce it and must not manufacture it, which
                 # is the whole point of the paid-door scoping.
                 return _ExecuteTool(scrub_targets=pii_targets, screened=not nothing_to_screen,
-                                    unsized_write=bool(eval_res.get("unsized_write")))
+                                    unsized_write=bool(eval_res.get("unsized_write")),
+                                    blank_columns=eval_res.get("columns_to_blank"))
 
             # 4. Handle actual Gateway crashes
             else:
@@ -12295,6 +12681,29 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             """Apply any PII scrub to an already-computed tool result. The SINGLE
             home for the post-execution scrub, shared by the sync and async finishers
             so DLP behaviour can't drift between them (#115 cleanup)."""
+            result = _apply_pattern_scrub(result, decision)
+            if getattr(decision, "blank_columns", None):
+                # The identifier columns, by name. A result with no names
+                # (plain tuples, prose) kept them, apart from SSN and card numbers above, and
+                # the person is told; the call's record says so too (`_BLANK_NOTE_NO_NAMES`).
+                result, named = _blank_identifier_columns(result)
+                if not named and not _result_is_empty(result):          # empty: nothing to blank
+                    print(f"⚠️  [AgentX SDK] '{_func_name}' returned no column names, so only "
+                          "social security and card numbers could be blanked in it; other "
+                          "identifiers (license, passport, tax id, bank account) were not.",
+                          file=sys.stderr)
+            return result
+
+        def _blank_note(decision, raw):
+            """The mark for this call's record when its result could not be blanked by name
+            (`_BLANK_NOTE_NO_NAMES`), else None."""
+            if getattr(decision, "blank_columns", None) and not _result_has_column_names(raw) \
+                    and not _result_is_empty(raw):                      # empty: nothing to blank
+                return _BLANK_NOTE_NO_NAMES
+            return None
+
+        def _apply_pattern_scrub(result, decision):
+            """The category scrub (SSN, card numbers, email, phone), by pattern."""
             if decision.scrub_targets:
                 # 🔴 SAY WHAT WE CANNOT DO, RATHER THAN LETTING THE LIST IMPLY WE DID IT ALL.
                 # The banner used to echo the gateway's whole list, so a developer read
@@ -12597,10 +13006,11 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             except Exception:
                 return False
 
-        def _note_result(call_state, raw, ok, link=None):
+        def _note_result(call_state, raw, ok, link=None, note=None):
             """What the tool returned, as its shape and record link, onto the rows this call's
             check wrote (`db.call_rows`), on the run file's writer thread: the shape reads the
-            whole result, and the caller does not wait for it. Never raises."""
+            whole result, and the caller does not wait for it. `note`: the blanking mark
+            (`_blank_note`), kept in the shape as `blank_note`. Never raises."""
             try:
                 rows = list(call_state.get("rows") or ())
                 if not rows:
@@ -12619,6 +13029,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                         return
                     if link:
                         shape["link"] = link
+                    if note:
+                        shape["blank_note"] = note
                     db_module.record_result_rows(rows, shape, path)
                 # Not waited for: nothing reads a result's shape when the call returns, and a
                 # synchronous tool would otherwise pay a second transaction on every call.
@@ -12690,7 +13102,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     _note_run(args, kwargs, None, type(exc).__name__, at)
                     raise
                 found = _found(raw) if _wants_result(call_state) else None
-                _note_result(call_state, raw, True, found[1] if found else None)
+                _note_result(call_state, raw, True, found[1] if found else None,
+                             note=_blank_note(decision, raw))
                 try:
                     unconfirmed = _read_back(args, kwargs, raw)
                 except AgentXUnconfirmedError as exc:
@@ -12754,7 +13167,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                         await _note_run_async(args, kwargs, None, type(exc).__name__, at)
                         raise
                     found = _found(raw) if _wants_result(call_state) else None
-                    _note_result(call_state, raw, True, found[1] if found else None)
+                    _note_result(call_state, raw, True, found[1] if found else None,
+                                 note=_blank_note(decision, raw))
                     try:
                         unconfirmed = await _read_back_async(args, kwargs, raw)
                     except asyncio.CancelledError:

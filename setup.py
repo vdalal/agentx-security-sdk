@@ -59,7 +59,7 @@ def _read_version():
 
 
 # Safely read README.md if it exists, otherwise use a default string
-long_description = "Runtime firewall for AI agents - watches every tool call, and once switched on blocks the catastrophic ones and tells the agent a safe path."
+long_description = "Catch your AI agents breaking your rules. Steer them to finish the job. With no key, built-in checks watch each wrapped tool call until you turn on blocking; with an AgentX key, your team's rules are checked too."
 if os.path.exists("README.md"):
     with open("README.md", "r", encoding="utf-8") as fh:
         long_description = fh.read()
@@ -69,7 +69,7 @@ setup(
     version=_read_version(),
     author="AgentX Core Team",
     author_email="founders@agentx-core.com",
-    description="Runtime firewall for AI agents - watches every tool call, and once switched on blocks the catastrophic ones and tells the agent a safe path.",
+    description="Catch your AI agents breaking your rules. Steer them to finish the job. With no key, built-in checks watch each wrapped tool call until you turn on blocking; with an AgentX key, your team's rules are checked too.",
     keywords="ai-agents, agent-security, llm-security, ai-firewall, prompt-injection, "
              "guardrails, llm-guardrails, agent-guardrails, tool-use, autonomous-agents, "
              "mcp, ai-safety, self-healing",
@@ -90,7 +90,8 @@ setup(
     # would be left out of the wheel.
     # `agentx run`'s start-up file is not in a package (Python imports it by its folder being on
     # PYTHONPATH), so it is named too.
-    package_data={"agentx_sdk": ["evidence_words.json", "matcher/demo/*", "_boot/sitecustomize.py"]},
+    package_data={"agentx_sdk": ["evidence_words.json", "sensitive_identifiers.json",
+                                 "matcher/demo/*", "_boot/sitecustomize.py"]},
     install_requires=[
         "requests>=2.25.0",
         # Time zone data, for `agentx match` on a calendar: Windows has none Python can read, so

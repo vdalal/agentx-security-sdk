@@ -1,4 +1,6 @@
-__version__ = "0.6.1"
+__version__ = "0.6.2"
+# 0.6.2: the free check stops a read that returns a sensitive identifier and blanks the identifier
+# columns of a one-row `SELECT *` peek; the gateway's `columns_to_blank` is honoured by name.
 # 0.6.1: `agentx match --from-sdk` reads the TypeScript SDK's run file by default, and
 # `rules_for_agent()` tells the agent its team rules.
 # 0.6.0, not 0.5.16: `agentx run` records an agent with no code change, and every call now
@@ -16,7 +18,7 @@ __version__ = "0.6.1"
 # The BUILD stamps the upload day into the package (build_stamp.py), so this in-tree
 # value is never hand-edited and does not move with __version__; it is only the
 # default a source checkout reads, and what the staleness tests read.
-__released__ = "2026-12-06"
+__released__ = "2026-12-09"
 
 # The rule "never ship SDK source under a version that is ALREADY published" still
 # stands; what is gone is the hand-maintained `__published__` constant that used to

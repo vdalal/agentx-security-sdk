@@ -44,6 +44,12 @@ EVALUATE_TIMEOUT_S = 30.0
 # on every gateway that has not been redeployed yet. The gateway's reader states the same
 # rule from its side, and the two are meant to be read together.
 #
+# 🔴 WHAT A KEY MAY SAY (the fourth rule of the contract): FACTS about the call,
+# and CONCLUSIONS that can only TIGHTEN (stop, hold, ask a person). The gateway decides
+# everything else itself: a key never carries "allow", "skip the judge" or "exempt", even one
+# the gateway could re-check. A label such as `BOUNDED` is a fact; what the gateway does with
+# it is its own decision.
+#
 # The LENGTH bound is what stops a long policy id (the id is the matched policy's own, and a
 # user-authored rule can make it any length) from arriving as a value the gateway cannot read
 # -- which reads as "no match" and silently restores every record this field exists to
@@ -1007,9 +1013,13 @@ class AgentXClient:
             #    session); the next active session contributes.
             if not gateway_reached:
                 return
-            # 3. Networked only — `local` has no control plane to send to.
+            # 3. Networked only: cloud, or a CONTROL_PLANE_URL the developer set without
+            #    choosing `local`. That second case used to be the `linked` mode; with
+            #    linked gone it is said as the facts it was, so who contributes is unchanged.
             mode = pulse._mode()
-            if mode not in ("linked", "cloud"):
+            _explicit = (pulse._env("AGENTX_MODE") or "").strip().lower()
+            _plane_set = bool((pulse._env("CONTROL_PLANE_URL") or "").strip())
+            if not (mode == "cloud" or (_plane_set and _explicit != "local")):
                 return
             api_key = resolve_api_key()
             if not api_key:

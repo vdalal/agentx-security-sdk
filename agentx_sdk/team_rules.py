@@ -108,6 +108,63 @@ def _check_number(r, p, rid):
         raise ValueError("%s: rule %s has unit %r; only \"cents\" is read" % (p, rid, r["unit"]))
 
 
+# A rule that counts over time: "at most 20 calls in any hour, per account". Only the gateway
+# counts, since it keeps the counts; this file reads, writes and checks the rule so both doors
+# accept the same file. A rule with any of
+# these keys is a counting rule and needs all four: no defaults, so a rule's version
+# (`rule_version`) never depends on what a reader assumes. 🔴 MIRROR of the gateway's
+# `_check_team_rule_count`.
+COUNT_KEYS = ("at_most", "per", "by", "then")
+COUNT_THEN = ("stop", "ask")
+# `by` names an argument (a dotted path) or one of these words: the whole key, the agent or the
+# session a call comes from.
+COUNT_BY_WORDS = ("key", "agent", "session")
+COUNT_AT_MOST_MAX = 1000000
+PER_RE = re.compile(r"^([1-9][0-9]{0,5})([mhd])\Z")
+PER_MIN_SECONDS = 60
+PER_MAX_SECONDS = 7 * 24 * 3600
+_PER_UNIT_SECONDS = {"m": 60, "h": 3600, "d": 86400}
+
+
+def per_seconds(per):
+    """`per` ("30m", "1h", "24h", "7d") in seconds, or None when it is not one this reads (a
+    minute to seven days). Never raises."""
+    m = PER_RE.match(per) if isinstance(per, str) else None
+    if not m:
+        return None
+    s = int(m.group(1)) * _PER_UNIT_SECONDS[m.group(2)]
+    return s if PER_MIN_SECONDS <= s <= PER_MAX_SECONDS else None
+
+
+def is_count_rule(rule):
+    """A rule that counts calls over time (it has `at_most`)."""
+    return isinstance(rule, dict) and "at_most" in rule
+
+
+def _check_count(r, p, rid):
+    """The counting keys of a rule, checked. Raises ValueError naming the rule."""
+    if not any(k in r for k in COUNT_KEYS):
+        return
+    n = r.get("at_most")
+    if not (isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= COUNT_AT_MOST_MAX):
+        raise ValueError("%s: rule %s needs \"at_most\", a whole number of calls from 1 to "
+                         "1,000,000" % (p, rid))
+    if per_seconds(r.get("per")) is None:
+        raise ValueError("%s: rule %s needs \"per\", the window the calls are counted in, such "
+                         "as 30m, 1h, 24h or 7d (a minute to 7 days)" % (p, rid))
+    by = r.get("by")
+    if not isinstance(by, str) or len(by) > 200 or not (
+            by in COUNT_BY_WORDS or ARGUMENT_RE.match(by)):
+        raise ValueError("%s: rule %s needs \"by\", what is counted separately: key, agent, "
+                         "session or the name of an argument such as account" % (p, rid))
+    if r.get("then") not in COUNT_THEN:
+        raise ValueError("%s: rule %s needs \"then\", what happens past the limit: \"stop\" or "
+                         "\"ask\"" % (p, rid))
+    if any(k in r for k in NUMBER_KEYS):
+        raise ValueError("%s: rule %s counts calls and cannot also hold at a number "
+                         "(\"argument\", \"hold_at\")" % (p, rid))
+
+
 def team_rules_path(path=None, project=None):
     """Explicit arg, else `AGENTX_TEAM_RULES_FILE`, else `<project>/.agentx/team-rules.json`,
     where the project is the one named (the hook names the folder its harness gave it) or the
@@ -147,6 +204,7 @@ def _check_rule(r, p):
     _check_safe_alternative(r, p, rid)
     _check_only_in(r, p, rid)
     _check_number(r, p, rid)
+    _check_count(r, p, rid)
     return r
 
 
@@ -242,7 +300,7 @@ def team_rules_fingerprint(rules):
 # 🔴 THE GATEWAY VERSIONS THE SAME FIELDS (`_TEAM_RULE_VERSION_FIELDS`), pinned by a test.
 RULE_VERSION_FIELDS = ("tools", "match", "argument", "hold_at", "currency", "currency_field", "unit",
                        "recipient", "only_in", "action", "where_ask_unsupported", "why",
-                       "safe_alternative")
+                       "safe_alternative", "at_most", "per", "by", "then")
 # What the readers assume when a rule leaves these out, so leaving one out is the same rule.
 _RULE_VERSION_DEFAULTS = {"action": "ask", "where_ask_unsupported": "warn"}
 
@@ -317,15 +375,18 @@ def _added(r):
 
 def add_team_rule(tools, match, why, *, said=None, owner=None, where_ask_unsupported="warn",
                   path=None, argument=None, hold_at=None, currency=None, currency_field=None,
-                  unit=None, recipient=None, only_in=None, safe_alternative=None):
+                  unit=None, recipient=None, only_in=None, safe_alternative=None,
+                  at_most=None, per=None, by=None, then=None):
     """Write one active rule and return it. Raises ValueError, with nothing written, on a rule
     that cannot be stored or a file that cannot be read. `argument` and `hold_at` make it a rule
-    with a number: it holds a call whose argument is at or above the number. `safe_alternative`
-    is the safe way to do it, shown to the agent with the rule (`agentx rule add --instead`)."""
+    with a number: it holds a call whose argument is at or above the number. `at_most`, `per`,
+    `by` and `then` make it a counting rule, checked by a gateway. `safe_alternative` is the safe
+    way to do it, shown to the agent with the rule (`agentx rule add --instead`)."""
     p = team_rules_path(path)
     rules = read_team_rules(p)
+    count = (at_most, per, by) if at_most is not None else None
     same = existing_team_rule(tools or [SHELL], match, rules, argument=argument,
-                              only_in=only_in)
+                              only_in=only_in, count=count)
     if same is not None:
         # A switched-off one says so: "already a team rule" alone reads as in force, and the
         # person is left wondering why the call still runs.
@@ -352,7 +413,8 @@ def add_team_rule(tools, match, why, *, said=None, owner=None, where_ask_unsuppo
     if hold_at is not None:
         rule["hold_at"] = hold_at
     for key, value in (("currency", currency), ("currency_field", currency_field),
-                       ("unit", unit), ("recipient", recipient)):
+                       ("unit", unit), ("recipient", recipient), ("at_most", at_most),
+                       ("per", per), ("by", by), ("then", then)):
         if value is not None:
             rule[key] = value
     if said and str(said).strip():
@@ -389,19 +451,23 @@ def add_tool_rule(tool, words=None, gateway_url=None, key=None):
     return add_team_rule([tool], [tool] + ([words] if words else []), asks_before(tool, words))
 
 
-def existing_team_rule(tools, match, rules, argument=None, only_in=None):
+def existing_team_rule(tools, match, rules, argument=None, only_in=None, count=None):
     """The rule in `rules` that checks the same tools for the same phrases (any order, any
     case) and reads the same argument (None for a rule on phrases alone), or None. Its reason
     and its number may differ; the match is what decides what gets asked. Without the argument
     in the key, a number rule beside an every-call rule on one tool was refused as the same
     rule. Mirror of the website's `sameRule`."""
-    def key(ts, ms, arg, only):
+    # `count`: (at_most, per, by) for a counting rule, else None. A counting rule and an ask rule
+    # on the same calls are two rules; two limits on the same calls (20 an hour, 100 a day) too.
+    def key(ts, ms, arg, only, cnt):
         return (frozenset(str(t).strip() for t in ts if str(t).strip()),
                 frozenset(str(m).strip().lower() for m in ms if str(m).strip()),
-                arg or None, frozenset(only or ()))
-    wanted = key(tools, match or [], argument, only_in)
+                arg or None, frozenset(only or ()), tuple(cnt) if cnt else None)
+    wanted = key(tools, match or [], argument, only_in, count)
     return next((r for r in rules
-                 if key(r["tools"], r["match"], r.get("argument"), r.get("only_in")) == wanted),
+                 if key(r["tools"], r["match"], r.get("argument"), r.get("only_in"),
+                        (r["at_most"], r["per"], r["by"]) if is_count_rule(r) else None)
+                 == wanted),
                 None)
 
 
@@ -574,6 +640,10 @@ def match_rules(tool_name, call_text, rules, arguments=None, environment=None):
             if not all((lead if m.lower() == full else m.lower()) in text for m in r["match"]):
                 continue
             if not applies_in(r, environment):
+                continue
+            # A counting rule is decided by the gateway, which keeps the counts; here it never
+            # holds a call. The gateway's walk skips it too.
+            if is_count_rule(r):
                 continue
             if "argument" not in r:
                 return r
@@ -1188,6 +1258,16 @@ with no --to it prints them, for an agent's system prompt.
                    the gateway looks for an argument such as to,
                    payee or customer, and adds up the tool's payments
                    together if none is found.
+  --at-most N      Count calls instead: at most N calls to the --tool
+                   in any window of --per; past that, a gateway stops
+                   the call and says when the next can run. A stopped
+                   call does not count. Only a gateway counts.
+  --per WINDOW     The window: 30m, 1h, 24h or 7d (up to 7 days).
+  --by NAME        Count each value of this argument apart (account),
+                   or agent or session. Left out: every call under
+                   your AgentX key together.
+  --then ask       Past the limit, hold the call for a person instead
+                   of stopping it.
   --said "QUOTE"   Optional: your words when you corrected the agent.
   --stop-where-cannot-ask
                    In Codex, which cannot ask, stop the call instead of
@@ -1199,6 +1279,7 @@ Examples:
   agentx rule add "run_suites.py" --why "the suites run once, at the end, with my go-ahead"
   agentx rule add --tool run_sql "DELETE FROM events" --why "events are kept for audits" --instead "run the archive job archive_old_events"
   agentx rule add --tool provision_instances --argument count --hold-at prod=25 --hold-at dev=500 --why "more than a handful of VMs needs a second look"
+  agentx rule add --tool send_invite --at-most 20 --per 1h --by account --why "LinkedIn limits how often one account acts"
 """
 
 
@@ -1303,9 +1384,53 @@ def every_call(rule):
 
 
 
+def _window_words(per):
+    """"1h" -> "the last hour", "30m" -> "the last 30 minutes", "7d" -> "the last 7 days"."""
+    m = PER_RE.match(per)
+    n, unit = int(m.group(1)), {"m": "minute", "h": "hour", "d": "day"}[m.group(2)]
+    return "the last %s" % unit if n == 1 else "the last %d %ss" % (n, unit)
+
+
+def _window_length(per):
+    """"1h" -> "an hour", "1d" -> "a day", "30m" -> "30 minutes"."""
+    m = PER_RE.match(per)
+    n, unit = int(m.group(1)), {"m": "minute", "h": "hour", "d": "day"}[m.group(2)]
+    return ("an hour" if unit == "hour" else "a %s" % unit) if n == 1 else "%d %ss" % (n, unit)
+
+
+def count_says(rule):
+    """What a counting rule allows, after the calls it names: "once 20 such calls for the same
+    account ran in the last hour"."""
+    by = rule["by"]
+    whose = ("" if by == "key" else " from the same agent" if by == "agent"
+             else " in the same session" if by == "session"
+             else " for the same %s" % by.rsplit(".", 1)[-1].replace("_", " "))
+    n = rule["at_most"]
+    return "once %d such call%s%s ran in %s" % (n, "" if n == 1 else "s", whose,
+                                                _window_words(rule["per"]))
+
+
+def does(rule, past=False, capital=False):
+    """The verb before `_describe(rule)`: "asks before", or "stops" for a counting rule that stops
+    past its limit; `past` for "asked before" / "stopped"."""
+    stops = is_count_rule(rule) and rule.get("then") == "stop"
+    word = ("stopped" if past else "stops") if stops else (
+        "asked before" if past else "asks before")
+    return word[:1].upper() + word[1:] if capital else word
+
+
 def _describe(rule):
     # Any one of the tools, and every phrase (`match_team_rule`): a comma said neither. The
     # website's `describeRule` and the gateway's `_evidence_team_rule_calls` word it the same.
+    if is_count_rule(rule):
+        # The calls it names, then the limit: "a call to the tool 'send_invite' that contains
+        # "linkedin.com", once 20 such calls for the same account ran in the last hour".
+        shown = shown_phrases(rule)
+        words = (" that contains %s" % _joined(('"%s"' % m for m in shown), "and")
+                 if shown else "")
+        return "%s%s, %s%s" % (
+            _joined(("a call to the tool '%s'" % t for t in rule["tools"]), "or"), words,
+            count_says(rule), only_in_words(rule))
     if "argument" in rule and "hold_at" in rule:
         # Not "every call": a rule with a number holds only a call at or above it. Every tool it
         # names (review: only the first was said; a rule from the file may name more).
@@ -1353,10 +1478,21 @@ def _sentence_end(text):
     return text if not text or text[-1] in ".!?" else text + "."
 
 
-def rule_sentence(rule):
+def rule_sentence(rule, counted=True):
     """The one line the agent is told for `rule`: what needs a person, why, the safe alternative
-    when the rule names one, then `[id, version VERSION]`, as `agentx rule list` says the version."""
-    parts = ["Ask a person before %s." % _describe(rule), "Why: %s" % _sentence_end(rule["why"])]
+    when the rule names one, then `[id, version VERSION]`, as `agentx rule list` says the version.
+    `counted`: the gateway the rules came from said it counts this agent's calls. Otherwise (no
+    key, a gateway that does not count, or one that could not be read) a counting rule is said as
+    a limit to keep, which is true wherever the agent runs."""
+    if is_count_rule(rule):
+        d = _describe(rule)
+        first = "%s%s, %s." % (d[:1].upper(), d[1:],
+                              ("is stopped, and the stop says when the next call can run"
+                               if rule.get("then") == "stop" else "needs a person first")
+                              if counted else "is past your team's limit; stay under it")
+    else:
+        first = "Ask a person before %s." % _describe(rule)
+    parts = [first, "Why: %s" % _sentence_end(rule["why"])]
     alt = rule.get("safe_alternative")
     if isinstance(alt, str) and alt.strip():
         parts.append("Safe alternative: %s" % _sentence_end(alt))
@@ -1367,13 +1503,14 @@ def rule_sentence(rule):
     return _CONTROL_RE.sub(" ", " ".join(parts))
 
 
-def rules_block(rules):
+def rules_block(rules, counted=True):
     """The block the agent is told: a title line, then one line per active rule, or "" when no rule
-    is active (nothing to tell, and an empty title would read as "there are no rules")."""
+    is active (nothing to tell, and an empty title would read as "there are no rules").
+    `counted`: as `rule_sentence`'s."""
     active = [r for r in rules if r.get("active", True)]
     if not active:
         return ""
-    return "\n".join([RULES_BLOCK_TITLE] + ["- " + rule_sentence(r) for r in active])
+    return "\n".join([RULES_BLOCK_TITLE] + ["- " + rule_sentence(r, counted) for r in active])
 
 
 _PROMPT_SAID = set()
@@ -1401,9 +1538,19 @@ def _gateway_rules(gateway_url, key):
     seen = _GATEWAY_RULES_SEEN.get((gateway_url, key))
     if seen and now - seen[0] < _GATEWAY_RULES_TTL:
         return seen[1]
-    listed = gateway_list(_gateway_view(gateway_url, key))
-    _GATEWAY_RULES_SEEN[(gateway_url, key)] = (now, listed)
+    view = _gateway_view(gateway_url, key)
+    listed = gateway_list(view)
+    counts = bool(isinstance(view, dict) and view.get("counts_calls") is True)
+    _GATEWAY_RULES_SEEN[(gateway_url, key)] = (now, listed, counts)
     return listed
+
+
+def _gateway_counts_calls(gateway_url, key):
+    """Whether the gateway last read for this key said it counts calls for a rule with a limit
+    (`counts_calls` on /v1/rules). False when unknown: an older gateway, one in cloud mode, or
+    one not read. Read after `_gateway_rules`."""
+    seen = _GATEWAY_RULES_SEEN.get((gateway_url, key))
+    return bool(seen and len(seen) > 2 and seen[2])
 
 
 def rules_in_force(gateway_url=None, key=None, path=None):
@@ -1450,11 +1597,19 @@ def rules_for_agent(gateway_url=None, key=None, path=None):
         from .envfile import check_call_key
         check_call_key("rules_for_agent()")
     try:
-        rules, _source = rules_in_force(gateway_url, key, path)
+        rules, source = rules_in_force(gateway_url, key, path)
     except Exception as err:
         _say_once("Could not read the team rules (%s), so the agent is told none." % err)
         return ""
-    text = rules_block(rules)
+    # "Is stopped" only where the gateway said it counts (code review: a cloud-mode gateway counts
+    # nothing); otherwise a counting rule is told as a limit to keep.
+    counted = False
+    if source == "gateway":
+        from .envfile import resolve_api_key
+        from .client import AgentXClient
+        counted = _gateway_counts_calls(gateway_url or AgentXClient().gateway_url,
+                                        key if key is not None else resolve_api_key())
+    text = rules_block(rules, counted=counted)
     if text:
         _record_handed([(r["id"], rule_version(r)) for r in rules if r.get("active", True)])
     return text
@@ -1617,8 +1772,8 @@ def _team_uses_line(view, rule_id):
 def _print_rule(r, view, local_uses=True):
     """One rule on the list screen: what it checks, what it did here and across the team, why,
     who added it."""
-    print("\n  %s %s" % ("Asks before" if r.get("active", True)
-                         else "Switched off. It asked before", _describe(r)))
+    print("\n  %s %s" % (does(r, capital=True) if r.get("active", True)
+                         else "Switched off. It " + does(r, past=True), _describe(r)))
     # What happened comes right under what the rule checks; why and who follow.
     if local_uses:
         uses = rule_use_counts(r["id"])
@@ -2000,11 +2155,13 @@ def _print_changes(there):
     """Each change made on the gateway, one rule a line: which, how, and what it does there."""
     for rid, how, r in there:
         if how == "removed":
-            print("     %s, %s. It asked before %s." % (rid, _CHANGE_WORDS[how], _describe(r)))
+            print("     %s, %s. It %s %s." % (rid, _CHANGE_WORDS[how], does(r, past=True),
+                                              _describe(r)))
         else:
             print("     %s, %s. %s %s." % (rid, _CHANGE_WORDS[how],
-                                          "Asks before" if r.get("active", True)
-                                          else "Switched off; it asked before", _describe(r)))
+                                          does(r, capital=True) if r.get("active", True)
+                                          else "Switched off; it " + does(r, past=True),
+                                          _describe(r)))
 
 
 def _pull(gateway_url, api_key, admin_key, assume_yes):
@@ -2071,10 +2228,12 @@ def _pull(gateway_url, api_key, admin_key, assume_yes):
     for r in took:
         lines.append("%s: %s. %s %s." % (
             r["id"], "added there" if r["id"] not in before else "changed there",
-            "Asks before" if r.get("active", True) else "Switched off; it asked before",
+            does(r, capital=True) if r.get("active", True)
+            else "Switched off; it " + does(r, past=True),
             _describe(r)))
     for r in gone:
-        lines.append("%s: removed there. It asked before %s." % (r["id"], _describe(r)))
+        lines.append("%s: removed there. It %s %s." % (r["id"], does(r, past=True),
+                                                       _describe(r)))
     if unsent:
         lines.append("Kept from this file, not sent to your gateway yet: %s."
                      % ", ".join(r["id"] for r in unsent))
@@ -2110,7 +2269,9 @@ def export_block(rules, exported):
     ids = ",".join("%s:%s" % (r["id"], rule_version(r)) for r in active)
     begin = "<!-- agentx:rules begin version=%s exported=%s%s -->" % (
         team_rules_fingerprint(active), exported, " ids=%s" % ids if ids else "")
-    body = ["- " + rule_sentence(r) for r in active] or [_NO_RULES_LINE]
+    # A coding agent's calls go through the hook, which never counts: a counting rule is told as a
+    # limit to keep.
+    body = ["- " + rule_sentence(r, counted=False) for r in active] or [_NO_RULES_LINE]
     return [begin, EXPORT_HEADING] + body + [EXPORT_END]
 
 
@@ -2300,7 +2461,10 @@ def _export(args, gateway_url, read_key, key_name="AGENTX_API_KEY"):
     active = [r for r in rules if r.get("active", True)]
     if not to:
         if active:
-            print(rules_block(active))
+            # For an agent's system prompt: a gateway counts its calls only when the rules came
+            # from one.
+            print(rules_block(active, counted=source.startswith("your gateway")
+                              and isinstance(view, dict) and view.get("counts_calls") is True))
         else:
             note("No team rule is in force in %s, so there is nothing to tell the agent." % source)
         return 0
@@ -2402,8 +2566,8 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                             ", so this machine's hook no longer checks it" if api_key else "")
                     else:
                         now = "changed there: %s %s%s" % (
-                            "it asks before" if g.get("active", True)
-                            else "switched off; it asked before", _describe(g),
+                            "it " + does(g) if g.get("active", True)
+                            else "switched off; it " + does(g, past=True), _describe(g),
                             "; this machine's hook checks that" if api_key else "")
                     _print_wrapped("on your gateway: %s. To take it into this file: agentx "
                                    "rule pull" % now)
@@ -2427,8 +2591,8 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             if target is None:
                 print("No team rule has the id %s. See them: agentx rule list" % rule_id)
                 return 1
-            if not _confirm(["About to remove %s: it asks before %s." % (target["id"],
-                                                                        _describe(target)),
+            if not _confirm(["About to remove %s: it %s %s." % (target["id"], does(target),
+                                                               _describe(target)),
                              "Why: %s" % target["why"],
                              "A%s on %s" % (_added(target)[1:],
                                                     _local_date(target.get("added_at")))],
@@ -2446,11 +2610,13 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
 
         phrases, tools, why, said, stop = [], [], None, None, False
         argument, hold_ats, money, only_in, instead = None, [], {}, [], None
+        count = {}
         i = 0
         while i < len(args):
             a = args[i]
             if a in ("--why", "--said", "--tool", "--argument", "--hold-at", "--currency",
-                     "--currency-field", "--unit", "--recipient", "--only-in", "--instead"):
+                     "--currency-field", "--unit", "--recipient", "--only-in", "--instead",
+                     "--at-most", "--per", "--by", "--then"):
                 if i + 1 >= len(args):
                     print(_USAGE)
                     return 1
@@ -2469,6 +2635,8 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                     only_in.append(value)
                 elif a in ("--currency", "--currency-field", "--unit", "--recipient"):
                     money[a[2:].replace("-", "_")] = value
+                elif a in ("--at-most", "--per", "--by", "--then"):
+                    count[a[2:].replace("-", "_")] = value
                 else:
                     tools.append(value)
                 i += 2
@@ -2494,6 +2662,13 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                 print("  --instead \"run the archive job archive_old_events\"")
                 return 1
             instead = instead.strip()
+        if count:
+            if argument is not None or hold_ats or money:
+                print("A rule counts calls (--at-most) or holds at a number (--argument), not "
+                      "both: add them as two rules.")
+                return 1
+            return _add_count_rule(tools, phrases, count, why, said, assume_yes, gateway_url,
+                                   read_key, only_in=only_in, instead=instead)
         if argument is not None or hold_ats or money:
             return _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop,
                                     assume_yes, gateway_url, read_key, money=money,
@@ -2509,8 +2684,8 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             preview["only_in"] = only_in
         same = existing_team_rule(preview["tools"], phrases, read_team_rules(), only_in=only_in)
         if same is not None:
-            _say("This is already a team rule: it asks before %s (%s). See it: "
-                 "agentx rule list" % (_describe(same), _added(same)))
+            _say("This is already a team rule: it %s %s (%s). See it: "
+                 "agentx rule list" % (does(same), _describe(same), _added(same)))
             return 1
         # Which door checks it. A rule naming only tools this project's record shows an SDK
         # agent calling is checked by a gateway, never by Claude Code or Codex (scoped review:
@@ -2755,6 +2930,93 @@ def _instead_lines(instead):
     if not instead:
         return []
     return ["Safe alternative: %s" % instead]
+
+
+def _add_count_rule(tools, phrases, count, why, said, assume_yes, gateway_url, read_key,
+                    only_in=None, instead=None):
+    """`agentx rule add --tool T --at-most N --per 1h [--by ARG] [--then stop|ask]`: a rule that
+    counts the calls it names and, past the limit, stops the next one (saying when one can run)
+    or holds it for a person. Only a gateway counts, so its screen says so."""
+    tools = list(dict.fromkeys(tools))
+    named = [t for t in tools if t not in (SHELL,) + SHELL_TOOLS]
+    if not named or len(named) != len(tools):
+        print("A rule that counts calls names the tools it counts, the functions or MCP tools a "
+              "gateway sees, for example:")
+        print("  agentx rule add --tool send_invite --at-most 20 --per 1h --by account "
+              "--why \"LinkedIn limits how often one account acts\"")
+        return 1
+    try:
+        at_most = int(count.get("at_most", ""))
+    except ValueError:
+        at_most = 0
+    if not 1 <= at_most <= COUNT_AT_MOST_MAX:
+        print("--at-most takes a whole number of calls, from 1 to 1,000,000.")
+        return 1
+    per = count.get("per")
+    if per is None or per_seconds(per) is None:
+        print("--per takes the window the calls are counted in: 30m, 1h, 24h or 7d (from a "
+              "minute to 7 days).")
+        return 1
+    by = count.get("by", "key")
+    if not (by in COUNT_BY_WORDS or (ARGUMENT_RE.match(by) and len(by) <= 200)):
+        print("--by names the argument that tells calls apart, such as account, or "
+              "profile.id inside an object; or agent or session. Leave it out to count every "
+              "call under your AgentX key together.")
+        return 1
+    then = count.get("then", "stop")
+    if then not in COUNT_THEN:
+        print("--then is stop (the call is stopped and the agent told when the next can run) or "
+              "ask (it is held for a person).")
+        return 1
+    if not why:
+        print("A team rule needs a reason, for example:")
+        print("  --why \"LinkedIn limits how often one account acts\"")
+        return 1
+    if not phrases and len(tools) != 1:
+        print("With more than one --tool, name the words every counted call contains, for "
+              "example: agentx rule add \"linkedin.com\" --tool browser_click --tool send_invite "
+              "--at-most 20 --per 1h --why \"...\"")
+        return 1
+    # The name the tool's calls start with, as for a rule with a number.
+    match = list(dict.fromkeys(phrases or [_leading_name(tools[0])]))
+    preview = {"tools": tools, "match": match, "at_most": at_most, "per": per, "by": by,
+               "then": then}
+    if only_in:
+        preview["only_in"] = only_in
+    same = existing_team_rule(tools, match, read_team_rules(), only_in=only_in,
+                              count=(at_most, per, by))
+    if same is not None:
+        _say("This is already a team rule: it %s %s (%s). See it: agentx rule list"
+             % (does(same), _describe(same), _added(same)))
+        return 1
+    if then == "stop":
+        lines = ["About to add a team rule. A gateway stops %s, and tells the agent when the next "
+                 "one can run." % _describe(preview)]
+    else:
+        lines = ["About to add a team rule. A gateway holds %s, for you to answer with agentx "
+                 "holds; where nobody can answer a hold, it stops the call." % _describe(preview)]
+    lines.append("A stopped call does not count." if then == "stop" else
+                 "A held call counts once a person approves it; one nobody approves does not.")
+    if by not in COUNT_BY_WORDS:
+        lines.append("A call with no %s is counted with every other call that has none. The "
+                     "gateway keeps a scrambled form of each %s it counts, for %s, never the "
+                     "value." % (by, by, _window_length(per)))
+    lines += _only_in_lines(only_in, tools)
+    lines += ["Why: %s" % why,
+              "The hosted gateway checks it once you send it with agentx rule push. Only a "
+              "gateway counts: the SDK on its own and the Claude Code hook do not."]
+    lines += _instead_lines(instead)
+    if not _confirm(lines, assume_yes):
+        return 1
+    _agree_before_a_change(gateway_url, read_key)
+    rule = add_team_rule(tools, match, why, said=said, only_in=only_in,
+                         safe_alternative=instead, at_most=at_most, per=per, by=by, then=then)
+    _say("Added %s, saved in %s. To remove it: agentx rule remove %s"
+         % (rule["id"], team_rules_path(), rule["id"]))
+    _say("Commit the file, and teammates get the same rule.")
+    if read_key:
+        _say(_PUSH_HINT)
+    return 0
 
 
 def _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop, assume_yes,

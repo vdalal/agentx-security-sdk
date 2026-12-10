@@ -196,7 +196,7 @@ def _endpoint():
     """Resolve where the pulse goes — reusing the SDK's existing control-plane var
     rather than a pulse-specific one:
       1. {CONTROL_PLANE_URL}/api/pulse — follow the plane the SDK is already
-         pointed at (linked/cloud), so a configured plane receives its own pulses
+         pointed at (any mode), so a configured plane receives its own pulses
          instead of the public host. /api/pulse is the canonical receiver on every
          plane; the gateway is not in the pulse path.
       2. the public default — for the cold, plane-less `local` install the pulse
@@ -215,21 +215,24 @@ def _endpoint():
 
 
 def _mode():
-    """Resolve the coarse data-plane mode (local | linked | cloud) for the funnel.
+    """Resolve the coarse data-plane mode (local | cloud) for the funnel.
 
     Mirrors the single canonical resolution used by the CLI (cli.py) and the
     gateway/UI (mode_config.py / mode.ts) so the four surfaces never disagree:
-    explicit AGENTX_MODE wins; else legacy AGENTX_ALLOW_PAYLOAD_SYNC=true => cloud;
-    else a CONTROL_PLANE_URL => linked; else local. This is a 3-value coarse fact
-    (same privacy class as os/python) — it names the install's adoption STAGE, not
-    the developer. Never raises."""
+    explicit AGENTX_MODE wins (`linked`, now gone, is read as local); else
+    legacy AGENTX_ALLOW_PAYLOAD_SYNC=true => cloud; else local. A CONTROL_PLANE_URL
+    alone no longer makes a mode. This is a coarse fact (same privacy class as
+    os/python): it names the install's adoption STAGE, not the developer. Older
+    SDKs still send "linked", and /api/pulse keeps accepting it. Never raises."""
     try:
         mode = (_env("AGENTX_MODE") or "").strip().lower()
-        if mode in ("local", "linked", "cloud"):
+        if mode in ("local", "cloud"):
             return mode
+        if mode == "linked":
+            return "local"
         if _truthy(_env("AGENTX_ALLOW_PAYLOAD_SYNC")):
             return "cloud"
-        return "linked" if (_env("CONTROL_PLANE_URL") or "").strip() else "local"
+        return "local"
     except Exception:
         return "local"
 

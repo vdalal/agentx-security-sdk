@@ -132,6 +132,22 @@ def team_rule_entries():
             off.append({"id": rid, "name": name,
                         "why": "A team rule (%s), switched off, so nothing matches it." % source})
             continue
+        if team_rules.is_count_rule(r):
+            # Only a gateway counts: the hook and the SDK on their own never hold a call on it.
+            in_force.append({"id": rid, "name": name, "kind": KIND_TEAM, "applies_to": None,
+                             "description": " ".join([
+                                 "%s %s, and tells the agent when the next one can run."
+                                 % (team_rules.does(r, capital=True), team_rules._describe(r))
+                                 if r.get("then") == "stop" else
+                                 "%s %s." % (team_rules.does(r, capital=True),
+                                             team_rules._describe(r)),
+                                 "Only a gateway counts calls: the AgentX hook and the SDK on "
+                                 "its own never hold a call on this rule. A gateway checks the "
+                                 "copy it reads: the project's team rules file when it runs "
+                                 "beside this project and was never sent rules, else the copy "
+                                 "last sent with agentx rule push.",
+                                 "Why: %s (%s)." % (r["why"].rstrip("."), source)])})
+            continue
         # Where the hook runs is the notes' and `team_rules_hook`'s to say, not each rule's.
         clauses = [
             "Asks before %s: the AgentX hook checks a matching shell or MCP call before Claude "
