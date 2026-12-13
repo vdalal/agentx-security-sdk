@@ -9,8 +9,8 @@ file, beside it, keeps what the ledger does not, and only when the developer ask
 - ``turn.reply(text, reasoning=None)`` at the end: what the agent told the person (and, with the
   setting below, the model's own summary of its reasoning). It ends the turn, so a later call is
   not filed under it. The block's end ends the turn too; on an error, an ``end`` line names the
-  error's type only. (``agentx_sdk.task()`` and ``agentx_sdk.reply()``, deprecated, write the same
-  lines.)
+  error's type only. (``agentx_sdk.task()`` and ``agentx_sdk.reply()``, the way in before
+  ``turn()``, were removed in 0.6.3.)
 - With a task running, each protected call that ran: its tool, its agent, its argument names, and
   what its ``verify=`` found.
 - What the tool declared it changes, when it did (``@agentx_protect(effect="books")``).
@@ -57,19 +57,19 @@ WITHHELD = "[withheld]"
 
 # (task id, run id) of the task this context is running, or None.
 _task_var = ContextVar("agentx_task", default=None)
-# The model the running task declared (`task(model=...)`), or None. Written on each ledger row
+# The model the running turn declared (`turn(model=...)`), or None. Written on each ledger row
 # (`db.log_intercept`), not in this file: a model name is not customer data.
 _model_var = ContextVar("agentx_model", default=None)
 # Calls made between tasks (values kept, no task running) are one run per gap. A gap belongs to the
 # session's trace, so calls the agent hands to worker threads or copied contexts (asyncio.to_thread,
-# a framework's executor) stay in it; with no trace, to this context. A gap ends at task(), reply(),
-# or after _GAP_IDLE_SECONDS with no call, so a process that never calls either does not make one
-# run of calls days apart.
+# a framework's executor) stay in it; with no trace, to this context. A gap ends when a turn starts
+# or replies, or after _GAP_IDLE_SECONDS with no call, so a process that never opens a turn does
+# not make one run of calls days apart.
 _gaps = {}                                          # trace -> [run id, time of its last call]
 _gap_var = ContextVar("agentx_gap", default=None)   # [run id, time of its last call], with no trace
 _GAP_IDLE_SECONDS = 30 * 60
 # Past this many open gaps, the idle ones are dropped: a service that starts a session per request
-# and never calls task() or reply() would otherwise keep one entry per request for its whole life.
+# and never opens a turn would otherwise keep one entry per request for its whole life.
 _GAPS_SWEEP_AT = 256
 _next_sweep = _GAPS_SWEEP_AT
 # The file's lock: held across a write and a cut, which can take a while on a full file.
@@ -164,8 +164,8 @@ def write_later(fn, *args):
 
 def flush(timeout=5.0):
     """Wait, up to `timeout` seconds, until every line handed to the writer so far is in the file.
-    In an async agent or a notebook the lines are written a moment after task(), the call or
-    reply() returns; call this before reading the file from the same process, or before running
+    In an async agent or a notebook the lines are written a moment after turn(), the call or
+    turn.reply() returns; call this before reading the file from the same process, or before running
     `agentx match` straight after. It blocks the caller, so not inside a running agent's event
     loop. Never raises."""
     try:
@@ -231,7 +231,7 @@ def current_task():
 
 
 def current_run():
-    """The run id of the task this context is running (new on each `task()`), or None: the ledger's
+    """The run id of the turn this context is running (new on each `turn()`), or None: the ledger's
     `turn_id` for a call made inside it."""
     current = _task_var.get()
     return current[1] if current else None
@@ -255,7 +255,7 @@ def _trace():
 
 
 _said = set()
-# Its own lock, never the file's: reply() asks it on the caller's thread (an event loop), and the
+# Its own lock, never the file's: turn.reply() asks it on the caller's thread (an event loop), and the
 # file's lock can be held across a long cut on the writer.
 _said_lock = threading.Lock()
 
@@ -413,8 +413,8 @@ class Turn:
     which can hold values. The error is raised on as before: nothing here catches it."""
 
     # 🔴 ITS OWN STATE, NOT THE CONTEXT'S. The turn keeps its ids and whether it ended, as the
-    # TypeScript `Turn` does: read from the shared context instead, a turn nested inside it (or a
-    # deprecated `task()` inside it) ended it, and a reply from a thread started without the
+    # TypeScript `Turn` does: read from the shared context instead, a turn nested inside it (or
+    # `agentx run`'s own turn inside it) ended it, and a reply from a thread started without the
     # context was dropped with a line saying the turn had ended, which was false.
     # On leaving the block the context goes back to what it held before the block.
 
@@ -506,42 +506,6 @@ def turn(text, *, id=None, by=None, model=None):
     return Turn(text, id=id, by=by, model=model)
 
 
-def _deprecated(name, use):
-    """A DeprecationWarning on each call, and one line on stderr the first time: Python shows a
-    DeprecationWarning only when it is raised from `__main__`, so a `task()` in an imported module
-    of the developer's would otherwise warn nobody. The
-    TypeScript SDK says it once on stderr the same way."""
-    import warnings
-    warnings.warn("agentx_sdk.%s() is deprecated and will be removed in a later release. Use "
-                  "agentx_sdk.turn(): with agentx_sdk.turn(request) as turn: ... "
-                  "turn.reply(answer)%s" % (name, use), DeprecationWarning, stacklevel=3)
-    if _first_time("task_deprecated"):
-        _say("[AgentX SDK] agentx_sdk.task() and agentx_sdk.reply() are deprecated and will be "
-             "removed in a later release. Use agentx_sdk.turn(): with agentx_sdk.turn(request) as "
-             "turn: ... turn.reply(answer)")
-
-
-def task(text, id=None, by=None, model=None):
-    """Deprecated: use `agentx_sdk.turn()`, which also ends the turn when its block ends, on an
-    error too. Kept working until a later release; each call issues a DeprecationWarning, and the
-    first says so on stderr.
-
-    Start a task: calls made after this, in this thread or async task, are recorded as part of it
-    until `reply()` or the next `task()`. Returns the task's id (the one given, or a new one)."""
-    _deprecated("task", "")
-    return _begin(text, id, by, model)[0]
-
-
-def reply(text, reasoning=None):
-    """Deprecated: use `turn.reply()` inside `agentx_sdk.turn()`. Kept working until a later
-    release; each call issues a DeprecationWarning, and the first says so on stderr.
-
-    Record what the agent told the person at the end of the task this context is running, and end
-    it. With no task running here, nothing is kept, and stderr says so once."""
-    _deprecated("reply", " (turn.reply(), not agentx_sdk.reply())")
-    _end_with_reply(text, reasoning)
-
-
 def _begin(text, id=None, by=None, model=None):
     """Start a turn in this context: (its id, its run id). The run file gets its request line."""
     from .decorators import trace_id_var, start_secure_session
@@ -564,7 +528,8 @@ def _end_with_reply(text, reasoning=None):
     """Record what the agent told the person at the end of the turn this context is running: the
     claim `agentx match` checks against the records. Ends the turn. With no turn running here,
     nothing is kept (a reply that belongs to no turn cannot be checked against one), and stderr
-    says so once.
+    says so once. Called by `agentx run`'s wrapper (agents_runner) and the evidence demo, which
+    open their turn with `_begin`; a developer uses `turn.reply()`.
 
     `reasoning` is the model's own summary of its reasoning, when your model client gives one: kept
     only with AGENTX_KEEP_ARG_VALUES=1, like argument values, since it holds what the agent saw.
@@ -574,8 +539,8 @@ def _end_with_reply(text, reasoning=None):
     current = _task_var.get()
     if not current:
         if _first_time("no_task_reply"):
-            _say("[AgentX SDK] agentx_sdk.reply() was called with no turn running here, so the "
-                 "reply was not kept. Use turn.reply() inside agentx_sdk.turn().")
+            _say("[AgentX SDK] A reply was given with no turn running here, so it was not kept. "
+                 "Use turn.reply() inside agentx_sdk.turn().")
         return
     _write_reply(current, text, reasoning)
     _task_var.set(None)

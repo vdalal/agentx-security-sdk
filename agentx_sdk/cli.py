@@ -164,7 +164,7 @@ def _rules_in_force_lines():
     row = "     %-28s %s"
     if n_ours is not None:
         lines.append(row % ("%d built-in polic%s, ours" % (n_ours, "y" if n_ours == 1 else "ies"),
-                            "customize the coaching:  agentx policies"))
+                            "change what they say:  agentx policies"))
         # The count is the catalog `agentx policies` lists, switched off or not; one switched
         # off in the policies file is named, or this row reads as all of them in force while
         # the evidence file lists it off (review 2).
@@ -185,6 +185,10 @@ def _rules_in_force_lines():
                                                                "" if n_checks == 1 else "s"),
                                 # "listed:" so the MCP door's longer command still fits 75.
                                 "listed:  %s --checks" % _audit_cmd()))
+            # What tells the two rows apart, said once: a reader counted 6 and 2 and could not
+            # tell why the two were listed apart. Not "always on": AGENTX_BYPASS_LOCAL_SHIELD=true
+            # skips them. What is true is that `agentx policies` cannot.
+            lines.append("        agentx policies cannot switch these off or reword them")
         except Exception:
             pass
     # What the policies file arms beyond the shipped rules. Armed, and on no line here, while
@@ -500,7 +504,10 @@ def _render_offline_dashboard(gateway_url, mode="local"):
         # lists of what one floor watches (founder walk). Printing all six here made the
         # opener six lines of list, so it says what happens to a call and points at the
         # screen that owns the list.
-        _does = ("written down and let through" if _watching else "stopped")
+        # Watching, a tool set to block still stops its calls, and the counts under this line
+        # can show one ("Caught, stopped: 1"): said here, or the two read as a contradiction.
+        _does = ("written down and let through, unless its tool is set to block" if _watching
+                 else "stopped")
         if _seen_your_own:
             _print_wrapped("Your agents are %s right now: a wrapped tool's calls are "
                            "recorded, and a call that trips the built-in floor is %s. "
@@ -577,14 +584,18 @@ def _render_offline_dashboard(gateway_url, mode="local"):
         # was on; 1 ran because nothing was" and `insights` said "blocked" and "recovered".
         # And the one that RAN was printed only on the branch below, which runs when there
         # are NO blocks, so a reader with both saw 1 here and went looking for the other.
-        print(f"  Blocked:                       {intercepts}")
+        # The session summary's words (caught, steered), so one count has one name on both.
+        print(f"  Caught, stopped:               {intercepts}")
         # The sample floor lives in db.format_ratio, not here. It was written inline on this
         # screen first and the session summary kept printing a decimal percentage over a
         # handful of rows, which is the same defect this line was added to remove.
-        print(f"  Recovered after a block:       {format_ratio(recoveries, intercepts)}")
+        # Named by what it counts. The session summary's
+        # "On record" is the same ratio with our demo runs left out; this one keeps them (the
+        # note below says how many), so the two never share a name.
+        print(f"  Retried narrower (with demos): {format_ratio(recoveries, intercepts)} stops")
         _would = census.get("would_blocks") or 0
         if _would:
-            print(f"  Caught but let through:        {_would}   (watching)")
+            print(f"  Caught, watching:              {_would}   (recorded, not stopped)")
         print(f"  Most tripped policy:           {top_offender}")
         # ...and whose calls they were: the footnote every other screen carries, over the
         # two counts above that can hold our own demo's rows. `agentx demo` blocks itself
@@ -630,7 +641,7 @@ def _render_offline_dashboard(gateway_url, mode="local"):
         # shape existed here. Fixing the instance leaves the template. A pointer rather
         # than the list itself, so the two screens do not drift into two renderings of one
         # thing.
-        print(f"\n  See what was blocked, by policy:   {_insights_cmd()}")
+        print(f"\n  See what was caught, by policy:    {_insights_cmd()}")
     else:
         # 🔴 THE WORST FORM OF THE "this machine" CLAIM LIVED HERE. A developer whose
         # catches are in another folder was told they had none, which is the false-empty
@@ -948,17 +959,18 @@ def _render_offline_dashboard(gateway_url, mode="local"):
         # The dashboard went with "It runs on your machine": a gateway the reader runs has none.
         # `_gateway_url` is unchanged; only the promise is.
         print()
-        _print_wrapped("Want deeper checks and automatic recovery? Use our hosted gateway with a "
-                       "free key and nothing to run, or run your own, where recovery uses your "
-                       "own Gemini key:")
+        _print_wrapped("Want deeper checks, and steering written for each task? Use our hosted "
+                       "gateway with a free key and nothing to run, or run your own, where its "
+                       "steering uses your own Gemini key:")
         print("     ▶ Get AgentX gateway access:  %s" % _gateway_url())
     else:
         # The same corrections on the twin. This arm greets a reader who already has a gateway
         # configured, and it cannot know where: a linked or cloud deployment may well be hosted
         # elsewhere. So it says what each kind of gateway takes, and nothing about theirs.
         print()
-        _print_wrapped("The gateway adds deeper checks and automatic recovery. Ours takes a free "
-                       "key and nothing to run; on one you run, recovery uses your own Gemini key:")
+        _print_wrapped("The gateway adds deeper checks, and steering written for each task. Ours "
+                       "takes a free key and nothing to run; on one you run, its steering uses "
+                       "your own Gemini key:")
         print("     ▶ Already a design partner?   docker compose up -d")
         print("     ▶ Get AgentX gateway access:   %s" % _gateway_url())
     print("=" * 75)
@@ -995,14 +1007,18 @@ def _self_corrections_line(pivots, recoverable):
     hits = pivots or 0
     could_have = recoverable or 0
     if hits > could_have:
-        return "%d recovered, %d recoverable  (counters disagree across a restart)" % (
-            hits, could_have)
+        return ("%d allowed narrower, %d blocks it could come back from  (counters disagree "
+                "across a restart)" % (hits, could_have))
     # ⚠️ NOT `intercepts`, AND NOT `socratic_nudges_issued` EITHER. Intercepts counts hard floor
     # blocks and HITL escalations that never handed anyone a receipt, which dilutes the rate
     # toward zero as the floor grows. Nudges counts only the judge-coached subset, which is the
     # denominator the GATEWAY used to divide by and no longer does. Either one prints a
     # different number under the same label as /v1/telemetry.
-    return "%s recovered (of the blocks it could come back from)" % format_ratio(hits, could_have)
+    # "allowed narrower" is the gateway's event (an allowed call that
+    # carried the block's receipt and was narrower), counted since it started; "retried
+    # narrower" is the SDK's (a later narrower call to the same tool ran). Two events, two names.
+    return ("%s blocks it could come back from, since the gateway started"
+            % format_ratio(hits, could_have))
 
 
 def _remote_json(res):
@@ -1115,9 +1131,13 @@ def execute_status_inspection(gateway_url, api_key, mode="local"):
     _print_hook_health()
     _print_held_tools()
     _print_unconfirmed_calls()
-    print(f"\n  🛑 Intercepts:               {telemetry.get('intercepts', 0)}")
-    print(f"  🧠 Socratic challenges:      {telemetry.get('socratic_nudges_issued', 0)}")
-    print(f"  🚨 Human escalations (HITL): {telemetry.get('human_escalations_required', 0)}")
+    # The session summary's words (caught, steered, sent to a person); the counts are the
+    # gateway's, unchanged. "Told the agent why" is a stop that sent the agent a reason: a rule's
+    # challenge, or a team rule's bare "Action prohibited by your rule." ("Safe way named"
+    # claimed a way forward the bare text does not name).
+    print(f"\n  🛑 Caught, stopped:          {telemetry.get('intercepts', 0)}")
+    print(f"  🧭 Told the agent why:       {telemetry.get('socratic_nudges_issued', 0)}")
+    print(f"  🚨 Sent to a person:         {telemetry.get('human_escalations_required', 0)}")
     # 🔴 THE SAMPLE FLOOR REACHES THE GATEWAY SCREEN TOO. This is the SAME command
     # (`agentx status`) as the offline flight recorder below, and it went on printing the
     # gateway's precomputed `agent_self_correction_rate_percent` bare -- so one nudge and one
@@ -1136,7 +1156,7 @@ def execute_status_inspection(gateway_url, api_key, mode="local"):
     # on screen explaining why. On the shared denominator the skew is exactly one thing -- a
     # pivot landing on a receipt minted before a restart -- so the cause named here is now the
     # real one.
-    print("  🔄 Self-corrections:         %s"
+    print("  🔄 Allowed narrower:         %s"
           % _self_corrections_line(telemetry.get('successful_agent_pivots', 0),
                                    telemetry.get('recoverable_blocks_issued', 0)))
     print(f"  🎛️  Neural sensitivity:       {policies_data.get('neural_threshold', 0.30)}"
@@ -2124,7 +2144,9 @@ def _print_coaching_effectiveness(verbose=False):
         blocks, recoveries = w["blocks"], w["recoveries"]
         # The rate is printed beside the counts it came from, never alone: "0%" over one
         # block is noise, and the reader can only tell that from the n.
-        print("    %s · %d recovered (%d%%)   %s"
+        # Named for what a RECOVERED row is: a later, narrower call to the
+        # same tool that ran; "recovered" also named the gateway's outcome below, a different count.
+        print("    %s · %d retried narrower (%d%%)   %s"
               % (_plural(blocks, "block"), recoveries,
                  round(w["recovery_rate"] * 100), db_module.shown_policy_name(w["policy_name"])))
         text = (w.get("coaching") or "").strip().replace("\n", " ")
@@ -2446,7 +2468,7 @@ def _print_local_blocks_section(census=None):
         line = "     %4dx   %s" % (r["blocks"],
                                    _shown_policy(r["policy_name"]) or "unattributed")
         if r["recoveries"] and _all_ours:
-            line += "   (%d recovered)" % r["recoveries"]
+            line += "   (%d retried narrower)" % r["recoveries"]
         elif r["recoveries"]:
             # ⚠️ AN EARLIER VERSION OF THIS COMMENT WAS FALSE, and it was false about the
             # thing the note at the top of this function exists to warn about. It said a
@@ -2486,10 +2508,10 @@ def _print_local_blocks_section(census=None):
                 # and dropping the all-case removes the only spelling that omitted a number.
                 # Every attribution line on these screens now names what it counted, which is
                 # the rule the neighbouring sections already follow.
-                line += ("   (%d recovered, %d of those from %s)"
+                line += ("   (%d retried narrower, %d of those from %s)"
                          % (r["recoveries"], ours, OURS_PHRASE))
             else:
-                line += "   (%d recovered)" % r["recoveries"]
+                line += "   (%d retried narrower)" % r["recoveries"]
         print(line)
         # WHICH TOOL, on its own line under the policy. The ledger has carried both on one
         # row since the beginning and no screen printed them together, so "which of my tools
@@ -2519,9 +2541,9 @@ def _print_local_blocks_section(census=None):
             _has_gateway_store = False
         if not _has_gateway_store:
             print("")
-            print("  A recovery is the agent revising a blocked call so it runs. Whether")
-            print("  the run then finished the job is not recorded here; only a gateway")
-            print("  sees that.")
+            print("  Retried narrower: the agent sent the same tool a narrower call and it")
+            print("  ran. Whether the run then finished the job is not recorded here;")
+            print("  only a gateway sees that.")
 
     print("")
     # 🔴 THE POPULATED HALF OF THE SAME FALSE CLAIM, and the one a developer actually reads:
@@ -2736,6 +2758,10 @@ def _print_recovery_section(census, verbose=False):
         print("=" * 75)
         return
 
+    # The section's one word, said once, so no count here needs a footnote.
+    print("  Allowed narrower: a later call that carried the block's receipt was")
+    print("  narrower, and the gateway allowed it.")
+    print("")
     # By class FIRST and always. The blended figure is the least useful cut: "our advice on
     # destructive writes works and our advice on network calls does not" is a work item,
     # "62%" is not.
@@ -2743,12 +2769,14 @@ def _print_recovery_section(census, verbose=False):
         if not b["readable"]:
             print("  %-22s %4d blocks   not enough data yet" % (name, b["blocks"]))
             continue
-        print("  %-22s %4d blocks   %d recovered (%s)"
+        # The gateway's outcome, by what it counts (an allowed call that
+        # carried the block's receipt and was narrower), never the ledger's "retried narrower".
+        print("  %-22s %4d blocks   %d allowed narrower (%s)"
               % (name, b["blocks"], b["recovered"], _share_pct(b["recovered"], b["settled"])))
 
     print("")
     if o["readable"]:
-        print("  Overall: %d settled - %d recovered (%s) - %d blocked again"
+        print("  Overall: %d settled - %d allowed narrower (%s) - %d blocked again"
               % (o["settled"], o["recovered"], _share_pct(o["recovered"], o["settled"]),
                  o["reblocked"]))
     else:
@@ -2772,8 +2800,11 @@ def _print_recovery_section(census, verbose=False):
         # Both numbers, because they answer different questions and collapsing them hides an
         # open run inside a "did not finish". The denominator is SETTLED runs, matching every
         # other rate here.
-        print("  %d runs hit a block - of the %d settled, %d finished after their last one"
+        # "finished" claimed what nothing here sees: the count is runs whose last block was
+        # followed by an allowed narrower call.
+        print("  %d runs hit a block. Of the %d settled, %d had an allowed narrower call"
               % (runs["with_a_block"], runs["settled"], runs["ended_on_a_recovery"]))
+        print("  after their last block.")
 
     # Never the recovery rate alone. The two fastest ways to raise it are to block more
     # loosely and to suggest something trivially safe, and only this line shows the first.
@@ -3686,11 +3717,11 @@ def _demo_row_note(count, of_total=None, pronoun="those", recoveries_too=0):
     _recovery_line = []
     if recoveries_too:
         if count == 1 and recoveries_too == 1:
-            _recovery_line = ["  So did its recovery."]
+            _recovery_line = ["  So did its narrower retry."]
         elif recoveries_too == 1:
-            _recovery_line = ["  So did the one recovery."]
+            _recovery_line = ["  So did the one narrower retry."]
         else:
-            _recovery_line = ["  So did all %d recoveries." % recoveries_too]
+            _recovery_line = ["  So did all %d narrower retries." % recoveries_too]
     key = "all"
     if key in _DEMO_NOTE_SAID:
         # 🔴 SHORTENED, NOT SUPPRESSED, AND THE FIRST CUT OF THIS GOT IT WRONG. Returning []
@@ -15313,7 +15344,7 @@ def _print_cli_usage(advanced=False):
     print("                'match --tasks FILE --log FILE --records FILE' checks yours;")
     print("                'match --from-sdk --records FILE' reads what this SDK kept)")
     print("  status      Local protection stats + armed policies (default; live view needs the gateway)")
-    print("  review      One-key pass over pending blocks: adopt a safe-path, or label a block")
+    print("  review      One-key pass over pending stops: adopt a safe-path, or label a stop")
     print("                ('--stats' for a summary of every incident's outcome, not just what's pending)")
     print("  allowlist   The tools and sites each agent may use, compared with your gateway's copy")
     print("                ('allowlist push' sends .agentx/allowlist.json to your gateway)")
@@ -15502,7 +15533,8 @@ def main():
     env = load_env_file()
 
     # AGENTX_MODE is the single switch (local | cloud). Mirror the gateway's resolution
-    # so the CLI never disagrees about the active mode. `linked` is
+    # so the CLI never disagrees about the active mode; a value naming no mode, which the
+    # gateway refuses, is warned about below. `linked` is
     # gone: read as `local` for one release, and a CONTROL_PLANE_URL alone no longer
     # picks a mode. `pull`, `push` and `sync` take the URL directly; they need no mode.
     mode = (os.environ.get("AGENTX_MODE") or env.get("AGENTX_MODE", "")).strip().lower()
@@ -15513,7 +15545,14 @@ def main():
         mode = "local"
     elif mode not in ("local", "cloud"):
         legacy_sync = (os.environ.get("AGENTX_ALLOW_PAYLOAD_SYNC") or env.get("AGENTX_ALLOW_PAYLOAD_SYNC", "false")).strip().lower() == "true"
+        named = mode
         mode = "cloud" if legacy_sync else "local"
+        # The gateway refuses a value that names no mode; the CLI still runs (most of its
+        # commands read local files), but says so rather than quietly disagreeing.
+        if named:
+            print(_wrap("AGENTX_MODE=%s is not a mode (local or cloud): the gateway will not "
+                        "start with it. This command reads it as %s." % (named[:40], mode),
+                        "⚠️  "), file=_chrome)
 
     api_key = resolve_api_key(env)
     # Shared with the SDK runtime and with `_gateway_reachable` above; see resolve_env.

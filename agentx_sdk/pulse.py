@@ -217,10 +217,12 @@ def _endpoint():
 def _mode():
     """Resolve the coarse data-plane mode (local | cloud) for the funnel.
 
-    Mirrors the single canonical resolution used by the CLI (cli.py) and the
-    gateway/UI (mode_config.py / mode.ts) so the four surfaces never disagree:
-    explicit AGENTX_MODE wins (`linked`, now gone, is read as local); else
-    legacy AGENTX_ALLOW_PAYLOAD_SYNC=true => cloud; else local. A CONTROL_PLANE_URL
+    Mirrors the resolution used by the CLI (cli.py) and the gateway/UI
+    (mode_config.py / mode.ts) for every value they accept: explicit AGENTX_MODE
+    wins (`linked`, now gone, is read as local); else legacy
+    AGENTX_ALLOW_PAYLOAD_SYNC=true => cloud; else local. An AGENTX_MODE naming no
+    mode stops the gateway and the CLI warns; the pulse never raises, so it
+    falls back like an unset one. A CONTROL_PLANE_URL
     alone no longer makes a mode. This is a coarse fact (same privacy class as
     os/python): it names the install's adoption STAGE, not the developer. Older
     SDKs still send "linked", and /api/pulse keeps accepting it. Never raises."""
@@ -651,8 +653,8 @@ def maybe_emit_nudge(session_stats):
             # No tier names (a stranger has never read them), and the link the reader of this
             # line can use: a free key is self-serve at /gateway; #request-access now lands on
             # the engineering-team offer.
-            print(" ▶ That was AgentX on this machine: it blocked the call and told your")
-            print("   agent what to do instead. With a free AgentX key, your gateway also")
+            print(" ▶ That was AgentX on this machine: it stopped the call and told your")
+            print("   agent the safe way to do it. With a free AgentX key, your gateway also")
             print("   holds the biggest calls for a person and writes the file a security")
             print("   reviewer asks for.")
             print("   Get a key: agentx-core.com/gateway")

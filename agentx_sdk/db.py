@@ -993,7 +993,7 @@ _EVENT_LOG_COLUMNS = [
     #
     # The provider's label for the model behind this call ("claude-opus-5", "gpt-5"), as the
     # coding-agent hooks are told it (Claude Code's SessionStart and model-switch events, Codex's
-    # events) or as the developer passes it (`agentx_sdk.task(model=...)`). NULL when nobody said.
+    # events) or as the developer passes it (`agentx_sdk.turn(model=...)`). NULL when nobody said.
     # Not customer data: a model name, so it lives here and not in the opt-in values file. It
     # exists so a change of model can be compared before and after, which needs the history
     # recorded from the start. A change made without the label moving is not seen here.
@@ -1015,8 +1015,8 @@ _EVENT_LOG_COLUMNS = [
     #   session_id: the coding-agent hook's session; the SDK's session trace (`trace_id_var`, the
     #               same value as `trace_id` on its rows); the MCP proxy's session.
     #   turn_id:    the hook: the prompt's id when the agent sends one, else "p<n>-<tag>", the n-th
-    #               prompt of the session (the tag keeps a resumed session's turns apart); the SDK: the run id `agentx_sdk.task()` made (random, new per
-    #               task; never the task's own id, which the developer chose and can be a ticket
+    #               prompt of the session (the tag keeps a resumed session's turns apart); the SDK: the run id `agentx_sdk.turn()` made (random, new per
+    #               turn; never the turn's own id, which the developer chose and can be a ticket
     #               number or an address); NULL with no task running, and always NULL from the MCP
     #               proxy, which never sees where a turn starts or ends.
     # Appended at the END.
@@ -5759,7 +5759,7 @@ def record_call(trace_id, agent_id, tool_name, arguments=None, stats=None, stats
 
 
 def _task_model():
-    """The model the running task declared (`agentx_sdk.task(model=...)`), or None. Read late,
+    """The model the running turn declared (`agentx_sdk.turn(model=...)`), or None. Read late,
     so this module never imports the run file's at load. Never raises."""
     try:
         from . import runs
@@ -5779,7 +5779,7 @@ def _sdk_session():
 
 
 def _task_turn():
-    """The run id of the task running in this context (`agentx_sdk.task()`), or None. Never
+    """The run id of the turn running in this context (`agentx_sdk.turn()`), or None. Never
     raises."""
     try:
         from . import runs
@@ -6137,8 +6137,8 @@ def log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, status,
                   quantity=0.0, posture=None, rule_uncompared=None, row_cap=None,
                   reversibility=None, dest_hosts=None, dest_domains=None, model=None,
                   session_id=None, turn_id=None):
-    # `model`: the provider's model label. None reads the one the running task declared
-    # (`agentx_sdk.task(model=...)`), so every door that writes through here carries it.
+    # `model`: the provider's model label. None reads the one the running turn declared
+    # (`agentx_sdk.turn(model=...)`), so every door that writes through here carries it.
     if model is None:
         model = _task_model()
     # `session_id` / `turn_id`: see the columns' comment. None reads the SDK's own (its session

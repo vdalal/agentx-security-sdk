@@ -72,7 +72,7 @@ class Run(object):
         # True when the reader knows the run belongs to no task (the SDK's own calls made between
         # tasks): never linked to a task by time, and never one task's missing run.
         self.untasked = untasked
-        # What the model said its reasoning was, when the developer passed it to reply(). Shown as
+        # What the model said its reasoning was, when the developer passed it to turn.reply(). Shown as
         # that, never as why the agent acted, and it never sets a cause or a count.
         self.reasoning = ""
         self.calls = []

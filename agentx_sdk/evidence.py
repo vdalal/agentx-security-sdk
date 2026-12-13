@@ -33,6 +33,13 @@ def words():
         return json.load(fh)
 
 
+def steer_lines(door):
+    """{rule id: plain line} for one door ("local" or "hosted"): for people, what the agent is told
+    to do instead when that rule's built-in check stops a call. A function of its own
+    because `_rules` has a local named `words`."""
+    return words()["steer_in_plain_words"][door]
+
+
 def _iso(ts):
     try:
         return datetime.fromtimestamp(float(ts), timezone.utc).isoformat()
@@ -135,6 +142,7 @@ def team_rule_entries():
         if team_rules.is_count_rule(r):
             # Only a gateway counts: the hook and the SDK on their own never hold a call on it.
             in_force.append({"id": rid, "name": name, "kind": KIND_TEAM, "applies_to": None,
+                             "steer_in_plain_words": None,
                              "description": " ".join([
                                  "%s %s, and tells the agent when the next one can run."
                                  % (team_rules.does(r, capital=True), team_rules._describe(r))
@@ -178,7 +186,7 @@ def team_rule_entries():
                        "and was never sent rules, else the copy last sent with agentx rule push.")
         clauses.append("Why: %s (%s)." % (r["why"].rstrip("."), source))
         in_force.append({"id": rid, "name": name, "kind": KIND_TEAM, "applies_to": None,
-                         "description": " ".join(clauses)})
+                         "steer_in_plain_words": None, "description": " ".join(clauses)})
     # ONE row, in order: the first matching rule answers, so swapping two rules changes what is
     # checked, and the fingerprint (computed over sorted rows) must move with it (review). In
     # force or off follows each rule's own `active`, which the row holds.
@@ -375,13 +383,17 @@ def _rules(local_descriptions, doc=None):
     in_force, off, rows, from_file = [], [], [], []
     held = {str(p.get("id")): p for p in (dec.LOCAL_POLICY_KEYWORDS or [])}
     moved = moved_while_off()
+    # A plain line for people beside each built-in safe way. The
+    # agent's own wording is untouched; these lines are only read into this file.
+    plain = steer_lines("local")
 
-    def entry(pid, name, category, kind, description):
+    def entry(pid, name, category, kind, description, steer=None):
         # `applies_to` has no local source (see `not_on_this_door`): present and null, so a
         # program reading both doors' files finds the same keys. No `category`: it is our
         # internal label, and the hosted file does not carry it (walk).
         return {"id": pid, "name": name, "kind": kind,
-                "description": description, "applies_to": None}
+                "description": description, "applies_to": None,
+                "steer_in_plain_words": steer}
 
     for p in doc["policies"]:
         pid = str(p["id"])
@@ -398,7 +410,10 @@ def _rules(local_descriptions, doc=None):
                                   ("built-in check and word list" if words_held
                                    else "built-in check")
                                   + (", your coaching wording" if p["customized"] else ""),
-                                  description))
+                                  description,
+                                  # Your own coaching wording replaced ours: our plain line would
+                                  # describe text the agent is no longer told.
+                                  None if p["customized"] else plain.get(pid)))
             rows.append(["rule", pid, held.get(pid)])
             if added:
                 from_file.append({"id": p["id"], "name": p["name"], "text": added, "own": False})
@@ -422,7 +437,8 @@ def _rules(local_descriptions, doc=None):
         in_force.append(entry(det["id"], det["name"], det.get("category"),
                               "built-in check and word list"
                               if (words or {}).get("blocked_intents") else "built-in check",
-                              _with(local_descriptions.get(str(det["id"])), added)))
+                              _with(local_descriptions.get(str(det["id"])), added),
+                              plain.get(str(det["id"]))))
         rows.append(["detector", det["id"], det["name"], words])
         if added:
             from_file.append({"id": det["id"], "name": det["name"], "text": added, "own": False})
@@ -618,6 +634,32 @@ def _opinion_counts(db_path):
     return total - ran - held - refused - halted, held, refused, halted, ran
 
 
+def _ours_counts(db_path):
+    """(stopped, ran while watching) among the counts above that came from AgentX's own demo and
+    example agents, or (0, 0) when that cannot be read. Said beside the counts: the quickstart's
+    stop was printed as the reader's own ("1 caught and stopped") while `agentx status` named it
+    as the demo's."""
+    from . import db
+    if not os.path.exists(db_path):
+        return 0, 0
+    try:
+        conn = db.calls_view(sqlite3.connect(db.read_only_uri(db_path), uri=True))
+        try:
+            sql, params = _not_run_or_opinion_clause()
+            ours_sql, ours_params = db._our_agents_clause()
+            total, ran, held, refused, halted = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(status IS 'WOULD_BLOCK'), 0), "
+                "COALESCE(SUM(status IS ?), 0), COALESCE(SUM(status IS ?), 0), "
+                "COALESCE(SUM(status IS ?), 0) FROM event_log WHERE %s AND %s" % (sql, ours_sql),
+                (db.HELD_STATUS, db.REFUSED_STATUS, db.HALTED_STATUS) + tuple(params)
+                + tuple(ours_params)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return 0, 0
+    return total - ran - held - refused - halted, ran
+
+
 def _record_head(db_path):
     from .cli import _record_status
     from . import db
@@ -782,7 +824,7 @@ def build(db_path=None):
         "coverage": coverage,
         "coverage_note": notes["coverage"],
         # The model labels each agent's calls named (the coding-agent hooks, or
-        # agentx_sdk.task(model=...)), with the first and last call: a reviewer can see which model
+        # agentx_sdk.turn(model=...)), with the first and last call: a reviewer can see which model
         # the record covers and when it changed. [] when no call named one.
         "models_seen": [{"agent": m["agent"], "model": m["model"],
                          "first": datetime.fromtimestamp(m["first"], timezone.utc).isoformat(),
@@ -1046,17 +1088,27 @@ def main(args=None, gateway_url=None, api_key="", admin_key=None, admin_refusal=
         # "stopped or held", of which 10 ran). Each kind is counted under its own words, over
         # the whole record, not the listed few hundred.
         stopped, held, refused, halted, watched = counts
+        ours_stopped, ours_watched = _ours_counts(db.DB_PATH)
+
+        def _ours(n):
+            # Only when some are ours, so a record of the reader's own calls reads as before.
+            return " (%d from AgentX's own demo or examples)" % n if n else ""
         # Held and not-run calls only when there are some, so the familiar line is unchanged
         # for every ledger without them.
-        calls = "%d stopped" % stopped
+        # The session summary's words: caught and stopped, caught while watching.
+        calls = "%d caught and stopped%s" % (stopped, _ours(ours_stopped))
         if held:
             calls += ", %d held for a person (not approved)" % held
         if refused:
             calls += ", %d not run (no verdict)" % refused
         if halted:
             calls += ", %d halted (a runaway loop)" % halted
-        calls += ", %d flagged while watching (%s)" % (watched, "it ran" if watched == 1 else "they ran")
-    print("Wrote %s: %d rules in force, %d switched off, %s."
+        calls += ", %d caught while watching (%s)%s" % (
+            watched, "it ran" if watched == 1 else "they ran", _ours(ours_watched))
+    # "checked", not "in force": on a watching install (the default with no key) a rule records
+    # and stops nothing, and "in force" read as blocking to a reviewer; the counts after it say
+    # what was stopped and what ran.
+    print("Wrote %s: %d rules checked, %d switched off, %s."
           % (out_path, len(doc["rules_in_force"]), len(doc["rules_off"]), calls))
     print(coverage_line(doc))
     # The one value the reader is told to keep and check later, so it is printed, not left at

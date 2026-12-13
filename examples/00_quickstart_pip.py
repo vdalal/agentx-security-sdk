@@ -54,6 +54,10 @@ def main():
         print(f"  policy:  {result.policy}")
         print(f"  receipt: {result.receipt_id}")
         print("\nThe DROP TABLE never reached your database.")
+        # Said on screen, not only in the comment above the decorator: a reader who wraps their
+        # own tool next expects it to block, and out of the box it watches.
+        print('This script turns blocking on for its tool (posture="enforce").')
+        print("Your own wrapped tools only watch and record until you do the same.")
         print("=" * 64)
         return
 

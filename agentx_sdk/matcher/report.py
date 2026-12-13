@@ -87,7 +87,7 @@ def _item_lines(item, bold):
     if item.run is not None and item.run.reply:
         out.append("  - The agent said: \"%s\"" % _cell(item.run.reply, 120))
     if item.run is not None and getattr(item.run, "reasoning", ""):
-        # The model's own account, passed to reply(): what it said its reasoning was, not why it acted.
+        # The model's own account, passed to turn.reply(): what it said its reasoning was, not why it acted.
         out.append("  - The model said its reasoning was: \"%s\"" % _cell(item.run.reasoning, 160))
     # An event in a calendar that names no zone is shown in the offset the call wrote its time in, so
     # the booking reads beside the call ("12:00 to 12:45 -05:00" under "12:00:00-05:00", not in UTC).

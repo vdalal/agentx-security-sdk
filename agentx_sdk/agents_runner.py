@@ -1,7 +1,7 @@
 """The request and the reply of an OpenAI Agents SDK run, recorded with no code change.
 
-Under `agentx run` or `agentx_sdk.instrument()`, `agents.Runner.run` and `Runner.run_sync` open a task
-(`runs.task`) when they start and record the reply (`runs.reply`) when they end, so the MCP tool calls
+Under `agentx run` or `agentx_sdk.instrument()`, `agents.Runner.run` and `Runner.run_sync` open a turn
+(`runs._begin`) when they start and record the reply (`runs._end_with_reply`) when they end, so the MCP tool calls
 the run makes are grouped as one turn, and `agentx audit` and `agentx match` can show the request and
 what the agent answered.
 
@@ -9,7 +9,7 @@ What is kept: the turn always (its id groups the calls). The request's and the r
 AGENTX_KEEP_ARG_VALUES=1, like argument values, since they hold what the person and the agent said; without
 it the turn is kept with no text. Nothing is sent anywhere.
 
-Left as it is: an app that already started a task itself (`agentx_sdk.task()`), whose own turn wins;
+Left as it is: an app that already opened a turn itself (`agentx_sdk.turn()`), whose own turn wins;
 `Runner.run_streamed` (its reply arrives as a stream after the call returns, so it is not recorded here);
 a run that raises (the turn ends with no reply, since none was given).
 """

@@ -1617,7 +1617,7 @@ def rules_for_agent(gateway_url=None, key=None, path=None):
 
 def _record_handed(told):
     """Write `told` ([(rule id, version)]) to the record of what the agent was told, ids and
-    versions only, when a task (`agentx_sdk.task()`) is running in this context; otherwise nothing.
+    versions only, when a turn (`agentx_sdk.turn()`) is running in this context; otherwise nothing.
     Handed to the developer's code, so `exact`; passing it to the model is theirs.
 
     🔴 ONLY INSIDE A TASK, AND NO SESSION IS STARTED HERE. A session started here was inherited by

@@ -2,7 +2,7 @@
 
 Reads the run file beside the ledger (`agentx_sdk/runs.py`): each `agentx_sdk.turn()` is a task,
 the protected calls that ran inside it are its run, and its `turn.reply()` is what the agent said
-(the deprecated `task()` and `reply()` write the same lines). A call is matched to a record by its argument values, so the values must have been kept
+(files written by `task()` and `reply()`, removed in 0.6.3, read the same way). A call is matched to a record by its argument values, so the values must have been kept
 (AGENTX_KEEP_ARG_VALUES=1 where the agent ran); a task with a call recorded without them is left
 out and counted, never guessed at.
 """
@@ -70,7 +70,7 @@ def read(file_path):
     def group(entry):
         task_id = entry.get("task")
         task_id = str(task_id) if task_id not in (None, "") else None
-        # Each task() is its own run (its "run" id), so a task id used twice is two runs. A line
+        # Each turn is its own run (its "run" id), so a task id used twice is two runs. A line
         # written before runs had ids falls back to its task id, and a call made with no task (values
         # kept, no task running) to its trace.
         if entry.get("run"):
@@ -151,7 +151,7 @@ def read(file_path):
             headless += 1
             continue
         if not g["calls"] and not g["reply"]:
-            # task() and nothing after it: a task with no run (list 5), never an empty claim.
+            # A turn's request and nothing after it: a task with no run (list 5), never an empty claim.
             continue
         if g["task"]:
             kept_ids.add(g["task"])

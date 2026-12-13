@@ -299,13 +299,14 @@ def text(doc, slack=True):
     for e in shown[:MAX_AGENTS_IN_TEXT]:
         calls = "" if e["calls"] is None else ", %s" % _plural(e["calls"], "call")
         lines.append("• %s%s:" % (e["agent"] or "(no agent name)", calls))
+        # The session summary's words: caught and stopped, caught while watching.
         if e["stopped"]:
-            lines.append("    " + _counted(e["stopped"], e["stopped_tools"], "stopped"))
+            lines.append("    " + _counted(e["stopped"], e["stopped_tools"], "caught and stopped"))
         if e["held"]:
             lines.append("    " + _counted(e["held"], e["held_tools"], "held for a person"))
         if e["flagged"]:
             lines.append("    " + _counted(e["flagged"], e["flagged_tools"],
-                                           "would have been stopped, and ran while watching"))
+                                           "caught while watching, and ran"))
         if e["new"]:
             lines.append("    New: " + "; ".join(_new_words(i) for i in e["new"][:5])
                          + ("; and %d more" % (len(e["new"]) - 5) if len(e["new"]) > 5 else ""))
@@ -314,7 +315,7 @@ def text(doc, slack=True):
     if len(shown) > MAX_AGENTS_IN_TEXT:
         lines.append("• and %s more with something to tell." % _plural(len(shown) - MAX_AGENTS_IN_TEXT, "agent"))
     if quiet:
-        lines.append("• Nothing stopped, held or flagged for %s: %s." % (
+        lines.append("• Nothing caught or held for %s: %s." % (
             _plural(len(quiet), "other agent") if shown else _plural(len(quiet), "agent"),
             ", ".join(e["agent"] or "(no agent name)" for e in quiet[:10])
             + (" and %d more" % (len(quiet) - 10) if len(quiet) > 10 else "")))
@@ -332,7 +333,7 @@ def text(doc, slack=True):
         if "new" in doc["could_not_read"]:
             lines.append("%s What is new could not be read this time." % warn)
     if "flagged" in doc["could_not_read"]:
-        lines.append("%s The calls flagged while watching could not be read this time." % warn)
+        lines.append("%s The calls caught while watching could not be read this time." % warn)
     if not doc["complete"]:
         lines.append("These are the newest 500 of their kind; there may be more.")
     lines.append("Details: %s" % (("agentx audit, on that machine" if slack else "agentx audit")
@@ -425,12 +426,13 @@ def main(args, api_key="", gateway_url="", now=None):
         return 2
     t = totals(doc)
     db.record_digest(record, _host(url), dest_id(url), items(doc), since, at=now)
-    said = [(t["stopped"], "stopped"), (t["held"], "held"), (t["flagged"], "flagged while watching")]
+    said = [(t["stopped"], "caught and stopped"), (t["held"], "held"),
+            (t["flagged"], "caught while watching")]
     if record == LOCAL:
         said.append((t["new"] + t["models"], "new"))
     said = ["%d %s" % (n, w) for n, w in said if n]
     print(_for_terminal("Sent the digest to %s, covering since %s: %s." % (
-        shown, _when(since), ", ".join(said) if said else "nothing stopped, held, flagged or new")))
+        shown, _when(since), ", ".join(said) if said else "nothing caught, held or new")))
     print("The next one to this URL starts here.")
     if last is None:
         print(_schedule_hint(gateway))

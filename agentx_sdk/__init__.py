@@ -1,4 +1,6 @@
-__version__ = "0.6.2"
+__version__ = "0.6.3"
+# 0.6.3: `task()` and `reply()` are removed (`turn()` replaces them); the session summary and the
+# line after a narrowed retry say caught, steered and recorded.
 # 0.6.2: the free check stops a read that returns a sensitive identifier and blanks the identifier
 # columns of a one-row `SELECT *` peek; the gateway's `columns_to_blank` is honoured by name.
 # 0.6.1: `agentx match --from-sdk` reads the TypeScript SDK's run file by default, and
@@ -18,7 +20,7 @@ __version__ = "0.6.2"
 # The BUILD stamps the upload day into the package (build_stamp.py), so this in-tree
 # value is never hand-edited and does not move with __version__; it is only the
 # default a source checkout reads, and what the staleness tests read.
-__released__ = "2026-12-09"
+__released__ = "2026-12-12"
 
 # The rule "never ship SDK source under a version that is ALREADY published" still
 # stands; what is gone is the hand-maintained `__published__` constant that used to
@@ -82,7 +84,7 @@ from .client import AgentXClient
 # A key chosen per call, for one process serving many customers (envfile.py).
 from .envfile import use_key, AgentXKeyError
 # What the agent was asked and said, kept on this machine for `agentx match` (runs.py).
-from .runs import turn, Turn, task, reply
+from .runs import turn, Turn
 # Tool calls checked and recorded with no decorator (instrumentation.py); `agentx run` arms it.
 from .instrumentation import instrument
 # The team rules as text for the agent's instructions (team_rules.py).
@@ -91,8 +93,6 @@ from .team_rules import rules_for_agent
 __all__ = [
     "turn",
     "Turn",
-    "task",
-    "reply",
     "instrument",
     "rules_for_agent",
     "agentx_protect",

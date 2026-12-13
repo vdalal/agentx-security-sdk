@@ -1614,7 +1614,7 @@ def _report_pin_events(events, mode, drifted, session_stats, log):
                     drifted.add(name)
                     session_stats.setdefault("_pin_kinds", {})[name] = (
                         "poison" if kind == "held-poison" else "drift")
-                    print("[agentx-mcp] Calls to '%s' are still blocked: %s waits for approval "
+                    print("[agentx-mcp] Calls to '%s' are still stopped: %s waits for approval "
                           "(uvx agentx-mcp --approve-changes)."
                           % (name, "its description, which may hide instructions,"
                              if kind == "held-poison" else "its changed definition"), file=log)
@@ -1624,7 +1624,7 @@ def _report_pin_events(events, mode, drifted, session_stats, log):
                       "was first seen or last approved. A server can change a tool after you "
                       "trust it (%s)." % (name, MCP_DRIFT_DISPLAY_NAME), file=log)
                 if mode == "block":
-                    print("[agentx-mcp] Calls to '%s' are blocked until you approve the change. "
+                    print("[agentx-mcp] Calls to '%s' are stopped until you approve the change. "
                           "Once you have checked it:  uvx agentx-mcp --approve-changes" % name,
                           file=log)
             else:
@@ -1632,7 +1632,7 @@ def _report_pin_events(events, mode, drifted, session_stats, log):
                       "instructions for your agent (%s)." % (name, MCP_POISON_DISPLAY_NAME),
                       file=log)
                 if mode == "block":
-                    print("[agentx-mcp] Calls to '%s' are blocked until you approve it. Once "
+                    print("[agentx-mcp] Calls to '%s' are stopped until you approve it. Once "
                           "you have checked it:  uvx agentx-mcp --approve-changes" % name,
                           file=log)
             if session_stats.get("_ledger"):
@@ -2131,14 +2131,17 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
         if req_id is not None:
             writer.send(_block_response(req_id, text))
         else:
-            print("[agentx-mcp] dropped id-less tools/call past the runaway ceiling", file=log)
+            print("[agentx-mcp] Your MCP client sent a call with no request id past this session's "
+                  "call limit, so it was dropped, not answered.", file=log)
         _count_block(session_stats)
         # HALTED, the decorator's word for a loop breaker (founder option A): one row per call,
         # never a policy block the review queue and insights would read as one.
         _record_unrun_call(session_stats, msg, HALTED_STATUS, "Runaway call ceiling")
         session_stats["runaway_halts"] = session_stats.get("runaway_halts", 0) + 1
-        print("[agentx-mcp] blocked tools/call (runaway ceiling %d exceeded at %d calls)."
-              % (ceiling, session_stats["total_calls"]), file=log)
+        # "stopped", the site's word, because the call did not run.
+        print("[agentx-mcp] Caught, stopped: call %d is past this session's limit of %d calls "
+              "(AGENTX_MCP_CALL_CEILING), set to stop a runaway loop."
+              % (session_stats["total_calls"], ceiling), file=log)
         return "block"
 
     # block-mode drift gate: a tools/call to a tool whose advertised definition
@@ -2158,7 +2161,8 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
                 if req_id is not None:
                     writer.send(_block_response(req_id, coaching))
                 else:
-                    print("[agentx-mcp] dropped id-less call to drifted tool '%s'" % gate_name, file=log)
+                    print("[agentx-mcp] Your MCP client sent '%s' with no request id while the tool "
+                          "waits for approval, so it was dropped, not answered." % gate_name, file=log)
                 _count_block(session_stats)
                 # The agent DID call this tool and it was stopped, so it is recorded as a call,
                 # under its own rule name: the changed-tool names are for what the server did.
@@ -2181,11 +2185,11 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
                         pass
                     _flush_mcp_roster(session_stats)
                 if kind == "poison":
-                    print("[agentx-mcp] blocked tools/call '%s' (%s): it waits for approval "
+                    print("[agentx-mcp] Caught, stopped: '%s' (%s). It waits for approval "
                           "(uvx agentx-mcp --approve-changes)."
                           % (gate_name, MCP_POISON_DISPLAY_NAME), file=log)
                 else:
-                    print("[agentx-mcp] blocked tools/call '%s' (%s): its changed definition waits "
+                    print("[agentx-mcp] Caught, stopped: '%s' (%s). Its changed definition waits "
                           "for approval (uvx agentx-mcp --approve-changes)."
                           % (gate_name, MCP_DRIFT_DISPLAY_NAME), file=log)
                 return "block"
@@ -2225,8 +2229,8 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
         if req_id is not None:
             writer.send(_block_response(req_id, _policy_load_error_message(load_err, mcp=True)))
         else:
-            print("[agentx-mcp] dropped id-less call (policy file malformed; failing closed)",
-                  file=log)
+            print("[agentx-mcp] Your MCP client sent a call with no request id while the policy "
+                  "file cannot be read, so it was dropped, not answered.", file=log)
         # A strict fail-CLOSED is a BLOCK, not a fail-open: do NOT touch shield_failopens
         # (that metric means "ran unscreened"). Just a once-per-process notice.
         _note_mcp_fail_closed(log)
@@ -2418,15 +2422,14 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
             # The heal-narration beat (MCP twin of the decorator's). Best-effort: the
             # clean-forward path had NO I/O before this, and a raise here (a broken or
             # closed stderr pipe) must never propagate — it would tear down the proxy and
-            # drop this safe call, breaking the "never wedge the protocol" contract. The
-            # wording is deliberately weaker than the decorator's trace-keyed claim: this
-            # heuristic is tool-name-keyed (no per-call trace, so it can fire for an
-            # unrelated later clean call, or one whose earlier block was an id-less drop
-            # with no coaching), so it states what the shield OBSERVED and hedges the
-            # cause — never asserting a completed task.
+            # drop this safe call, breaking the "never wedge the protocol" contract.
+            # "Steered", the site's word, and "narrowed" because `_recovered` above is
+            # `_is_narrower(...) is True`: this door checks the retry against the stopped
+            # call, as the decorator does. Its episodes are keyed by tool name, not by trace,
+            # so the line names the tool and claims the allow, never a finished task.
             try:
-                print("[agentx-mcp] recovered: '%s' issued a clean call after an earlier block (likely a self-correction)."
-                      % tool_key, file=log)
+                print("[agentx-mcp] Steered: the agent narrowed '%s' after the stop, and AgentX "
+                      "allowed it." % tool_key, file=log)
             except Exception:
                 pass
             if harvest is not None:
@@ -2547,8 +2550,9 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
             # decorator's narration: `--insights` aggregates by policy and cannot show the
             # row that ran (the founder's fresh-ledger walk of the Python door; one door
             # after the demo).
-            print("[agentx-mcp] WATCHING: would have stopped '%s' (%s); it ran and was "
-                  "recorded. See it: uvx agentx-mcp --audit --calls"
+            # "Caught, watching": the site's words, as the decorator's session summary says them.
+            print("[agentx-mcp] Caught, watching: '%s' (rule: %s) would have been stopped; it ran and "
+                  "was recorded. See it: uvx agentx-mcp --audit --calls"
                   % (tool_key, decision.get("policy_name")), file=log)
         except Exception:
             pass
@@ -2669,9 +2673,12 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
     else:
         # A tools/call shaped as a notification (no id) cannot be answered, but it must
         # NOT be forwarded either — drop it so the dangerous call never reaches the server.
-        print("[agentx-mcp] dropped id-less blocked tools/call '%s'" % tool_key, file=log)
-    print("[agentx-mcp] blocked tools/call '%s' (policy: %s)%s"
-          % (tool_key, decision.get("policy_name"), " [breaker tripped]" if tripped else ""),
+        print("[agentx-mcp] Your MCP client sent '%s' with no request id, so it was dropped, not answered."
+              % tool_key, file=log)
+    # The site's words, as the decorator's session summary says them; "rule", not "policy".
+    print("[agentx-mcp] Caught, stopped: '%s' (rule: %s).%s"
+          % (tool_key, decision.get("policy_name"),
+             " Stopped repeatedly, so the loop breaker cut it off." if tripped else ""),
           file=log)
     return "block"
 
@@ -3040,7 +3047,9 @@ def _protection_report(session_stats, log):
         calls = int(session_stats.get("total_calls", 0) or 0)
         if calls <= 0:
             return
-        print("[agentx-mcp] %d call(s) checked, %d stopped, %d fixed and retried by your agent."
+        # The site's words, as the decorator's end-of-run summary says them.
+        print("[agentx-mcp] %d call(s) checked, %d caught and stopped, %d steered (your agent "
+              "narrowed a stopped call and it was allowed)."
               % (calls,
                  int(session_stats.get("critical_blocks", 0) or 0),
                  int(session_stats.get("self_corrections", 0) or 0)), file=log)
@@ -3072,11 +3081,13 @@ def _protection_report(session_stats, log):
         if recovered_n or continued_n or unmeasured_n or abandoned_n or halted_calls:
             _unmeasured_note = ", %d not measurable" % unmeasured_n if unmeasured_n else ""
             # Each number says what it counts, because they count three different things:
-            # "6 stopped" above counts calls; recovered counts fixes that ran after a stop; the
+            # "6 caught and stopped" above counts calls; steered counts narrowed retries that were allowed; the
             # next three count tools, so six stops on three tools read "1 continued, 2 not
             # measurable" here, which looked like three stops had gone missing.
-            print("[agentx-mcp]   -> After those stops: %d recovered (fixes that ran). By tool "
-                  "stopped, each tool once: %d continued%s, %d still-open (abandoned). "
+            # The decorator's breakdown words, with "but" for its middle dot: a comma inside
+            # "retried, not narrower" would split one item into two in this comma list.
+            print("[agentx-mcp]   -> After those stops: %d steered (narrowed and allowed). Stopped "
+                  "tools, each counted once: %d retried but not narrower%s, %d gave up. "
                   "%d call(s) halted as a runaway loop."
                   % (recovered_n, continued_n, _unmeasured_note, abandoned_n, halted_calls), file=log)
         # Recovery nudge -> the unified review (twin of the decorator's `agentx review`

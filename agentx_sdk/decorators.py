@@ -2165,6 +2165,11 @@ _session_stats = {
     # distinction, so "has anyone seen us catch something in their OWN code" was unanswerable.
     # See _note_own_agent_block. Rides the pulse as a coarse boolean; never an agent NAME.
     "own_agent_block": False,
+    # Its mirror: True once a block this session came from one of OUR agents (the demo, the
+    # examples). Screen-only, never sent: it decides whether the summary explains that "On
+    # record" left this session's stops out. Without it the note printed in every later
+    # session of an install that had once run the demo, about stops from another day.
+    "our_agent_block": False,
     # True once this process ran `agentx demo`. Every counter beside it moves on the demo
     # exactly as it does on a developer's own agent, so without this the pulse cannot say
     # which of the two it is reporting. Set by cli._mark_demo_session; a coarse boolean.
@@ -3335,6 +3340,17 @@ def _print_agentx_summary():
     except Exception:
         history = None
         _ledger_unreadable = True
+    # How many stops "On record" left out because they were our demo's or examples': said under the
+    # numbers, or the quickstart reads "Caught, stopped: 1 | On record: 0" one screen before
+    # `agentx status` counts that same stop as 1 (and names it as the demo's).
+    _ours_left_out = 0
+    if not _ledger_unreadable and history is not None:
+        try:
+            _all = get_lifetime_stats(exclude_ours=False) or {}
+            _ours_left_out = max(0, int(_all.get("total_intercepts", 0) or 0)
+                                 - int(history.get("total_intercepts", 0) or 0))
+        except Exception:
+            _ours_left_out = 0
     _ledger_read = not _ledger_unreadable       # False => we could not read it AT ALL
     history = history or {}
     # What goes after "On record:" when the ledger could not be READ. Not "0": a zero is a
@@ -3370,7 +3386,7 @@ def _print_agentx_summary():
     # Uses the `{:<3} |  note` shape of the counters below it rather than inventing a second
     # layout for one line.
     print(f" 🛠️  Tool calls:            {_session_stats['total_calls']:<3} "
-          f"|  every call, blocked or not")
+          f"|  every call, stopped or not")
     # 🔴 A NON-DEFAULT SWITCH SAYS SO, WHERE SOMEONE WOULD LOOK. Printed only when the
     # operator set it, so it is not noise for the default install. Two reasons it earns a
     # line. It changes where a matched call is decided, which is the thing a gateway operator
@@ -3461,7 +3477,10 @@ def _print_agentx_summary():
     # happened. "On record" is true whatever the surviving window is -- and it has to be,
     # because the row cap can make that window much shorter than 30 days for a busy agent,
     # so a fixed "last 30 days" would just be the same lie with a number in it.
-    print(f" 🛑 Intercepts:            {_session_stats['intercepts']:<3} |  On record: "
+    # The website's words: caught, steered, recorded. "Caught, stopped" is the intercept counter,
+    # "Caught, watching" the would-block one, "Steered" the self-corrections, "Steered after a
+    # stop" the per-episode rate.
+    print(f" 🛑 Caught, stopped:       {_session_stats['intercepts']:<3} |  On record: "
           f"{history.get('total_intercepts', 0) if _ledger_read else _NO_RECORD}")
     # 🔴 The "Critical Blocks" line is GONE. It printed a session counter that incremented
     # on every block beside a cumulative one that counted two policy names, so the two
@@ -3485,15 +3504,15 @@ def _print_agentx_summary():
     # our own demo and examples by design, which is exactly how the summary came to say
     # nothing tripped on the first screen a new user runs.
     if _session_stats.get("would_blocks_seen", 0) > 0:
-        print(f" 🔍 Audit Catches:         {_session_stats['would_blocks_seen']:<3} |  "
-              f"recorded, not blocked")
+        print(f" 🔍 Caught, watching:      {_session_stats['would_blocks_seen']:<3} |  "
+              f"recorded, not stopped")
     # Conditional for the same reason as the line above, and its own label for the
     # same reason too: a rule match is neither an intercept nor an audit catch. It is a call
     # that ran and happens to be the shape a rule the reader wrote names. `_seen`, not the
     # pulse counter, so our own demo traffic still shows on the screen it was run to fill.
     if _session_stats.get("rule_matches_seen", 0) > 0:
         print(f" 🧩 Your Rules Matched:    {_session_stats['rule_matches_seen']:<3} |  "
-              f"recorded, not blocked; a gateway that reads the file stops these")
+              f"recorded, not stopped; a gateway that reads the file stops these")
 
     # --- FIXED: Display the Human Override metrics cleanly inside the table block layout ---
     # 🔴 THE SECOND HALF OF THIS LINE WAS THE SESSION NUMBER PRINTED TWICE. It read
@@ -3502,7 +3521,7 @@ def _print_agentx_summary():
     # lifetime escalations -- the ledger has no ESCALATED status -- so there was no number
     # to put there. Dropping the half we cannot source beats maintaining a copy of the half
     # we can. Same class as the two labels above, found while fixing them.
-    print(f" 🚨 Human Escalations:     {_session_stats['human_escalations']:<3} |  this run")
+    print(f" 🚨 Sent to a person:      {_session_stats['human_escalations']:<3} |  this run")
     # Conditional, like the audit-catch line: calls that ended WITHOUT RUNNING and were not
     # intercepts, so without these a run whose only stops were holds or outages read as one
     # with none. The TS SDK's words (wrap.ts).
@@ -3531,7 +3550,7 @@ def _print_agentx_summary():
         # read by someone whose gateway did not answer, and it cannot know where that one runs.
         # Keep all three renderings saying one thing.
         print("     -> the gateway would have evaluated these. Ours takes a free key and")
-        print("        nothing to run; on one you run, recovery uses your own Gemini key:")
+        print("        nothing to run; on one you run, its steering uses your own Gemini key:")
         print("        %s" % GATEWAY_URL)
 
     # --- AUDIT: the operator's POLICY CONFIG could not be read, so their own rules were not
@@ -3572,7 +3591,8 @@ def _print_agentx_summary():
         print(f" 🔌 Breakers Tripped:      {cb_trips:<3} |  "
               f"{'a runaway loop was' if cb_trips == 1 else 'runaway loops were'} halted")
 
-    print(f" 🔄 Self-Corrections:      {_session_stats['self_corrections']:<3} |  On record: "
+    # "Steered calls", a count, so it does not read as the share on the next line.
+    print(f" 🔄 Steered calls:         {_session_stats['self_corrections']:<3} |  On record: "
           f"{history.get('total_self_corrections', 0) if _ledger_read else _NO_RECORD}")
     # 🔴 THE SAMPLE FLOOR REACHES THIS LINE TOO, AND IT DID NOT WHEN IT SHIPPED. The floor
     # was written on the status screen and this print went on rendering `{:.1f}%`, so after
@@ -3591,10 +3611,15 @@ def _print_agentx_summary():
     # The rule this follows: a count printed beside another count either names the population
     # it counted, or the screen reconciles the two. Naming is the cheap half, so it is the one
     # done here. Four words, and the line stops needing a footnote.
-    print(f" 📈 Recovery:              {format_ratio(recovered_ch, total_ch)} challenges"
+    # A ratio says what it counts, and no two computations share a
+    # name. This one counts a later, narrower call to the same tool that ran (_credit_recovery),
+    # per stopped tool this run and per stop on record. "Steered after a stop" stays a word for
+    # one call, and "Steer recovery" waits for its own computation (a turn-scoped
+    # definition), so neither names this ratio.
+    print(f" 📈 Retried narrower:      {format_ratio(recovered_ch, total_ch)} stopped tools"
           f" this run |  On record: "
           f"{format_ratio(history.get('total_self_corrections', 0), history.get('total_intercepts', 0)) if _ledger_read else _NO_RECORD}"
-          f"{' blocks' if _ledger_read else ''}")
+          f"{' stops' if _ledger_read else ''}")
 
     # 🔴 DELETION IS NEVER INVISIBLE. P-57 removed an entire ledger quietly and printed
     # "Clean slate!"; the rule taken from it is that the person whose data it was gets told.
@@ -3661,9 +3686,9 @@ def _print_agentx_summary():
                     - looped_ch)
         _held_note = (f" · {_held_ch} on a run where a held call was answered"
                       if _held_ch > 0 else "")
-        print(f"    ↳ of {total_ch} challenge(s): "
-              f"{recovered_ch} recovered · {continued_ch} continued · "
-              f"{abandoned_ch} abandoned · {looped_ch} looped{_unmeasured_note}{_held_note}")
+        print(f"    ↳ of {total_ch} stopped tool(s): "
+              f"{recovered_ch} retried narrower · {continued_ch} retried, not narrower · "
+              f"{abandoned_ch} gave up · {looped_ch} looped{_unmeasured_note}{_held_note}")
         if unmeasured_ch:
             # Names what the two arms of _is_narrower actually read, so the sentence cannot
             # promise less (or more) than the predicate: statements, and the labelled
@@ -3681,8 +3706,15 @@ def _print_agentx_summary():
         # divides by THIS number rather than by the intercept count they just read.
         # Printed only when they actually differ, so a clean run stays quiet.
         if _session_stats["intercepts"] != total_ch:
-            print("       (Intercepts counts blocks; a tool blocked again in the same "
-                  "run is one challenge)")
+            print("       (Caught counts each stop; a tool stopped twice in one run "
+                  "counts once here)")
+    # Under the numbers and their breakdown, so it reads as a note on "On record", not as part
+    # of the line above it. Only in a session that itself stopped something of ours: that is
+    # when "Caught, stopped" above counts a stop "On record" leaves out. In a later session the
+    # two numbers do not disagree, and the note would explain a difference nobody can see.
+    if _ours_left_out and _session_stats.get("our_agent_block"):
+        print(f"    On record leaves out AgentX's own demo and examples "
+              f"({_ours_left_out} {'stop' if _ours_left_out == 1 else 'stops'} of theirs).")
 
     # --- PROTECTION STREAK: the retention half of the value report — a reason to
     #     keep the SDK wired after the first catch. LOCAL-ONLY bookkeeping in
@@ -3762,7 +3794,7 @@ def _print_agentx_summary():
         print("─"*60)
         # "item(s)" not "block(s)": the count spans BOTH kinds — blocks needing a
         # verdict AND reframes ready to adopt — so naming only one under-describes the count.
-        print(" 💡 %s from your agents %s a quick review: label a block, or adopt"
+        print(" 💡 %s from your agents %s a quick review: label a stop, or adopt"
               % ("1 item" if _pending == 1 else "%d items" % _pending,
                  "awaits" if _pending == 1 else "await"))
         print("    a safe path it learned:")
@@ -5124,6 +5156,8 @@ def _note_own_agent_block(agent_id, stats=None):
         named = isinstance(agent_id, str) and agent_id.strip() != ""
         if named and not _is_demo_agent(agent_id):
             target["own_agent_block"] = True
+        elif named:
+            target["our_agent_block"] = True
     except Exception:
         # A telemetry flag must never break a block. Failing here leaves the flag False,
         # which UNDERSTATES real adoption -- the safe direction for a number we would
@@ -10722,7 +10756,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
 
     ``effect`` says what the tool changes in the world when it runs: ``"books"`` (it makes a
     booking) or ``"cancels"`` (it removes one). It is kept in the local run file beside each call
-    (with ``agentx_sdk.task()`` or ``AGENTX_KEEP_ARG_VALUES=1``), and ``agentx match`` checks a
+    (inside ``agentx_sdk.turn()`` or with ``AGENTX_KEEP_ARG_VALUES=1``), and ``agentx match`` checks a
     ``"books"`` tool's calls against your calendar. Without it, the report names the tool as not
     checked and shows the line to add. Nothing reads meaning into the tool's name.
 
@@ -12032,7 +12066,11 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     # visible AND countable on the pulse (self_corrections).
                     if _credit_recovery(current_trace_id, func_name, query, structured_args):
                         log_self_correction(current_trace_id, agent_id, func_name)
-                        print(f"🔄 [AgentX SDK] Recovered: '{func_name}' was revised and ran.")
+                        # "narrowed" is what _credit_recovery checked (_is_narrower), so the
+                        # line claims no more. Printed BEFORE the tool runs (the wrapper runs it
+                        # next, and it can still fail), so it claims the allow, not "it ran",
+                        # as the gateway twin below does.
+                        print(f"🔄 [AgentX SDK] Steered: the agent narrowed '{func_name}' after the stop, and AgentX allowed it.")
                     # 🔴 `screened` IS THE KEYLESS TIER'S WHOLE ANSWER. This is the keyless
                     # allow: there is no Layer 2 behind it, so if the local shield threw
                     # (shield_failopens) or AGENTX_BYPASS_LOCAL_SHIELD was set, NOTHING looked
@@ -12601,7 +12639,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     # is hoisted to the wrapper shell and runs next, so the wording
                     # claims the revision + approval, NOT completion (the call could
                     # still fail when it runs).
-                    print(f"🔄 [AgentX SDK] Recovered: the agent revised its approach after the block and the safe '{func_name}' call was approved.")
+                    print(f"🔄 [AgentX SDK] Steered: the agent narrowed '{func_name}' after the stop, and the gateway allowed it.")
 
                 # Cleared to run. Execution is hoisted to the wrapper shell (so the
                 # async wrapper can `await` it); any PII scrub rides along as a
