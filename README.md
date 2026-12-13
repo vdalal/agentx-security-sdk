@@ -1,12 +1,12 @@
 # 🛡️ AgentX SDK: The Action Firewall for AI Agents
 
 [![PyPI](https://img.shields.io/pypi/v/agentx-security-sdk.svg)](https://pypi.org/project/agentx-security-sdk/)
-[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
+[![Python](https://img.shields.io/pypi/pyversions/agentx-security-sdk.svg)](https://pypi.org/project/agentx-security-sdk/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 LLM agents are powerful and brittle. Given the wrong prompt they will drop a production table, read a secret, or POST your data to an attacker's URL. A traditional guardrail answers with a hard `403` that kills the run and burns the tokens you already spent.
 
-AgentX is different, and it protects you with zero keys. The hero is a deterministic **Shield** that runs in-process, screening every call against a floor that needs no LLM and no network: `DROP TABLE`, SSRF, secret reads, destructive shell and cloud teardown. Out of the box it watches and records what it finds and blocks nothing. Set `AGENTX_POSTURE=enforce`, or pin a single tool with `posture="enforce"`, and the same floor stops those calls before they run and hands your agent coaching to self-correct on. It escalates the consequential-but-legitimate ones (large transfers, external publishes, runaway spend, bulk deletes) for a human to approve. No API key, no signup, no LLM round-trip.
+AgentX is different, and it protects you with zero keys. The hero is a deterministic **Shield** that runs in-process, screening every call against a floor that needs no LLM and no network: `DROP TABLE`, SSRF, secret reads, destructive shell and cloud teardown. Out of the box it watches and records what it finds and blocks nothing. Set `AGENTX_POSTURE=enforce`, or pin a single tool with `posture="enforce"`, and the same floor stops those calls before they run and tells your agent the safe way, so it can narrow the call and finish the job. AgentX calls that a steer. It escalates the consequential-but-legitimate ones (large transfers, external publishes, runaway spend, bulk deletes) for a human to approve. No API key, no signup, no LLM round-trip.
 
 This repository is the MIT-licensed SDK: the keyless Shield, which you can read, audit, and run yourself with no AgentX account.
 
@@ -55,7 +55,7 @@ result = run_sql(query=untrusted)
 
 if is_block(result):
     print(f"Blocked by policy: {result.policy}")
-    llm.send(result.challenge)   # feed the safe-path challenge back so the agent self-corrects
+    llm.send(result.challenge)   # send the safe way back so the agent narrows its call
 else:
     use(result)                  # not blocked: the real return value
 ```
@@ -107,7 +107,7 @@ No Python in your stack? Run it on demand with [`uvx`](https://docs.astral.sh/uv
 }
 ```
 
-(`pipx run agentx-mcp <real server command>` works the same way.) A blocked call comes back to the agent as a coaching tool error it can self-correct on, so the run keeps going and the dangerous call never reaches the server.
+(`pipx run agentx-mcp <real server command>` works the same way.) A stopped call comes back to the agent as a tool error that tells it the safe way, so it can narrow the call and the run keeps going. The dangerous call never reaches the server.
 
 ## Read what your agent did
 
@@ -146,9 +146,9 @@ pip install -r examples/requirements.txt
 
 ## What is open, and what is hosted
 
-This repo is the keyless **Shield**: a deterministic in-process floor with in-band coaching, MIT-licensed, no account required. It watches by default and stops the catastrophic call once you turn blocking on, and that is the whole story for keeping it from executing.
+This repo is the keyless **Shield**: a deterministic in-process floor that tells the agent the safe way in the same reply, MIT-licensed, no account required. It watches by default and stops the catastrophic call once you turn blocking on, and that is the whole story for keeping it from executing.
 
-The **Recover** tier turns a block into a completed task. When you connect the hosted gateway, the agent gets a task-fitting path back and finishes the run instead of crashing, with human-in-the-loop review on the consequential calls. Recover runs in the hosted gateway, not in this SDK. Request access at [agentx-core.com](https://agentx-core.com).
+**With an AgentX key**, the hosted gateway steers your agent: a stopped call comes back with the safe way, so the agent can narrow it and keep going instead of crashing, and the consequential calls wait for a person to approve. That runs in the hosted gateway, not in this SDK. Request access at [agentx-core.com](https://agentx-core.com).
 
 ## Development
 
