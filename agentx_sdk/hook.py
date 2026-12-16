@@ -126,10 +126,11 @@ def _posture_warning():
     """The resolver's warning for a posture it does not know, in words for this window, or None.
 
     The resolver prints it to stderr, which Claude Code discards for a hook, so a developer who
-    typed AGENTX_POSTURE=watch got enforce with nothing on screen. Same rule as the resolver:
-    a value outside audit/enforce resolves to enforce."""
+    typed an unknown value got enforce with nothing on screen. Same rule as the resolver: "watch"
+    reads as audit, and any other value outside audit/enforce resolves to enforce."""
+    from .decorators import posture_word
     value = (os.environ.get("AGENTX_POSTURE") or "").strip().lower()
-    if value and value not in ("audit", "enforce"):
+    if value and posture_word(value) not in ("audit", "enforce"):
         return ("AgentX: posture '%s' is not a value AgentX knows, so it is blocking (enforce). "
                 "To watch without blocking, set AGENTX_POSTURE=audit; to block, "
                 "AGENTX_POSTURE=enforce." % value)
@@ -229,8 +230,16 @@ def _watching_notice(decision, tool):
         # enforcing install, so the install command would change nothing (review).
         how = ("To block calls like this, start Claude Code without %s (%s keeps blocking on "
                "in every session)." % (why, enforce))
-    return ("AgentX would have stopped this %s call (%s). Watching (%s), so AgentX lets it through; it is "
-            "recorded for agentx audit. %s" % (tool, name, why, how))
+    return ("AgentX would have stopped this %s call (%s). Watching (%s), so AgentX lets it through; %s. %s"
+            % (tool, name, why, _WATCH_RECORDED, how))
+
+
+# What an answer says of the call's row, and what is true when the row could not be written
+# (`_not_recorded`). The answers use these names, so the two cannot drift.
+_WATCH_RECORDED = "it is recorded for agentx audit"
+_CODEX_RECORDED = "runs, and it is recorded."
+_RECORDED_CLAIMS = ((_WATCH_RECORDED, "it could not be recorded"),
+                    (_CODEX_RECORDED, "runs. It could not be recorded."))
 
 
 # Claude Code permission modes in which a hook's "ask" does not reach the developer. Auto mode
@@ -517,7 +526,7 @@ def _team_answer(rule, harness, answer, event=None, command=None, tool=None):
                 "permissionDecisionReason": reason + " Codex cannot ask, so this rule stops the "
                 "call here; the developer can run it themselves."}), "stop"
         return _with_message(answer, [reason + " Codex cannot ask for approval, so the call "
-                                      "runs, and it is recorded."]), "warn"
+                                      + _CODEX_RECORDED]), "warn"
     mode = (event or {}).get("permission_mode")
     if mode in _MODES_THAT_DO_NOT_ASK:
         how = _hand_back(command, tool, mode, needs_yes=bool(rule.get("note")))
@@ -739,8 +748,10 @@ def decide(event, posture=None, harness="claude"):
         # (that row says what the rules saw, before any answer), so `record-ran` logs only "ran";
         # without it, "asked N, ran M" would leave these out of M.
         record["team_row_written"] = 1
-    _keep(event, project, posture, tool_key, arguments, decision, challenge, record, team=team,
-          agent_id=agent_id, team_stopped=outcome == "stop")
+    if not _keep(event, project, posture, tool_key, arguments, decision, challenge, record, team=team,
+                 agent_id=agent_id, team_stopped=outcome == "stop") and outcome != "stop":
+        # A stop makes no claim about the row, and hands back the command to copy: never edited.
+        answer = _not_recorded(answer)
     return answer
 
 
@@ -987,13 +998,31 @@ def _agent_id(project, harness):
 def _keep(event, project, posture, tool_key, arguments, decision, challenge, record, team=None,
           agent_id=AGENT_ID, team_stopped=False):
     """Write the ledger row, then this call's counter file. A ledger fault loses only the row:
-    the verdict stands and is counted as given, never as a fail-open (the call was screened)."""
+    the verdict stands and is counted as given, never as a fail-open (the call was screened).
+    Returns whether the row was written."""
     try:
+        from . import db
+        before = db.lost_here()
         _record(event, project, posture, tool_key, arguments, decision, challenge, record,
                 team=team, agent_id=agent_id, team_stopped=team_stopped)
+        written = db.lost_here() == before
     except Exception:
-        pass
+        written = False
     _write_call_record(project, event, record)
+    return written
+
+
+def _not_recorded(answer):
+    """`answer` without its claim that the call was recorded, for a row that could not be written: the words
+    are chosen before the row is."""
+    said = (answer or {}).get("systemMessage")
+    if not isinstance(said, str):
+        return answer
+    for claim, truth in _RECORDED_CLAIMS:
+        before, found, after = said.rpartition(claim)       # ours is the last: a rule's own words come first
+        if found:
+            said = before + truth + after
+    return dict(answer, systemMessage=said)
 
 
 def _team_rule_row(rule):

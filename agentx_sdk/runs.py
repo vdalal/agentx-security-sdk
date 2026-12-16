@@ -349,6 +349,8 @@ def _write(entry, target):
             line = json.dumps(_as_plain_text(entry), ensure_ascii=False, default=str) + "\n"
         _say_once("values" if "args" in entry else "task", target)
         with _lock:
+            from . import db
+            db.make_folder(target)
             with open(target, "a", encoding="utf-8") as fh:
                 fh.write(line)
             if os.path.getsize(target) > _MAX_BYTES:

@@ -37,16 +37,22 @@ def _agentx_start():
         instrumentation.started_by_run = True
     except Exception:
         if first:
-            _say("agentx run: this Python (%s) cannot import agentx_sdk, so the MCP tool calls it "
+            _say("agentx run: this Python (%s) cannot import agentx_sdk, so the tool calls it "
                  "makes are not checked or recorded. Install it for this Python: \"%s\" -m pip "
                  "install agentx-security-sdk" % (sys.executable, sys.executable))
     else:
+        try:
+            # Registered before the app runs, so it is said last, after the session summary.
+            import atexit
+            atexit.register(instrumentation.say_if_nothing_seen)
+        except Exception:
+            pass
         try:
             instrument(quiet=not first)
         except Exception as exc:
             # Said every time, never gated on `first`: a failure after this Python's success line
             # must still be said, and a repeated line is the lesser harm.
-            _say("agentx run: AgentX could not start in this Python (%s): %s. Its MCP tool calls "
+            _say("agentx run: AgentX could not start in this Python (%s): %s. Its tool calls "
                  "are not checked." % (sys.executable, exc))
     _run_the_apps_own(here)
 

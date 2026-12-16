@@ -40,7 +40,7 @@ def print(*args, **kwargs):  # noqa: A001 - every line this module prints, on pu
     _builtins.print(*args, **kwargs)
 
 
-from .client import AgentXClient
+from .client import AgentXClient, new_call_id, note_outcome
 # 🔴 THE SHARED QUESTION, NOT A SHARED VERDICT (the shared-question split).
 # "Which text in this call is a statement" has ONE home in this package, so the readers inside it
 # cannot answer differently. ⚠️ The hosted gateway does NOT import this file -- its image is built
@@ -1524,6 +1524,18 @@ def _env_flag_is_true(name, default=False):
     return bool(default)
 
 
+# "watch" is the public word for audit (the website says an install "starts by watching"), so a
+# person who types it gets what they asked for. Every reader of a posture value goes through this;
+# anything else unknown still resolves to enforce.
+POSTURE_ALIASES = {"watch": "audit"}
+
+
+def posture_word(raw):
+    """A posture value as the resolver reads it: lower-cased, stripped, "watch" read as "audit"."""
+    value = str(raw if raw is not None else "").strip().lower()
+    return POSTURE_ALIASES.get(value, value)
+
+
 def _watch_source(override, enforcement_level):
     """What set watch on this call, in the words the gateway records: "tool option" (the
     tool's own `posture=`), "AGENTX_POSTURE", or None (not watching, or the rung's default,
@@ -1532,7 +1544,7 @@ def _watch_source(override, enforcement_level):
         return None
     if override is not None:
         return "tool option"
-    if (os.environ.get("AGENTX_POSTURE") or "").strip().lower() == "audit":
+    if posture_word(os.environ.get("AGENTX_POSTURE")) == "audit":
         return "AGENTX_POSTURE"
     return None
 
@@ -1727,6 +1739,7 @@ def _resolve_enforcement(override=None, *, keyless_door=False):
     # reaching for a posture gets the one that is not the default.
     if raw == "":
         raw = "enforce"
+    raw = posture_word(raw)
     if raw in ("audit", "enforce"):
         return raw
     if not _ENFORCEMENT_WARNED:
@@ -1810,6 +1823,30 @@ def start_secure_session():
     trace_id_var.set(session_id)
     return session_id
 
+
+# Under `agentx run` or `agentx_sdk.instrument()`, each framework run is a session of its own, set at
+# the run's entry (framework_tools.scope_*), and the tasks and threads the run starts carry it. A
+# call made outside any run gets a session where it is made, as in an app that is not instrumented:
+# calls in one task are checked together, calls in separate tasks are not. One session for the whole
+# process would link the conversations a server runs side by side, and a false stop is worse than a
+# missed link.
+
+
+# The session the SDK started by itself for a call made outside any run (not one the app started):
+# a framework run that begins later in the same task or thread replaces it rather than joining it,
+# so a direct call on a server's worker thread never links the requests that thread serves next.
+adhoc_session_var: ContextVar = ContextVar("agentx_adhoc_session", default="")
+
+
+def _session_for_call():
+    """This call's session id: the one in force, else a new one for where the call is made."""
+    current = trace_id_var.get()
+    if current:
+        return current
+    session = start_secure_session()
+    adhoc_session_var.set(session)
+    return session
+
 # --- NEW: CIRCUIT BREAKER EXCEPTION ---
 class AgentXCircuitBreakerTripped(Exception):
     """Raised when an agent is caught in an infinite apology loop.
@@ -1870,8 +1907,14 @@ class AgentXPolicyLoadError(Exception):
 #     .safe_path   the policy's preferred alternative, if it names one (else None)
 #     .retry_after when a team rule that counts calls stopped it: the UTC time the next
 #                  call can run, "2026-12-07T14:32:05Z" (else None)
-#     str(result)  both, plus the retry instruction: this is what to feed your LLM
+#     str(result)  both, plus the retry instruction: this is what to feed your LLM. For a held
+#                  call nobody approved, a JSON object saying so, which tells it NOT to retry
 #     .receipt_id  incident id — pass it back on retry to thread the recovery loop
+#     .held        True when the call was held for a person who did not approve it: do not send
+#                  it again. False for every other stop, which the agent may revise and retry
+#     .no_verdict  True when nothing decided the call: the gateway refused the key or the request,
+#                  could not be used, or could not be reached with AGENTX_FAIL_MODE=closed. Fix the
+#                  key or the gateway; revising the call changes nothing
 #
 # A circuit-breaker trip (the agent looping with no progress) is a SEPARATE event:
 # it always RAISES `AgentXCircuitBreakerTripped`, is not a policy block, and
@@ -1896,14 +1939,14 @@ class AgentXBlock(str):
     it ALSO carries the block's structured fields, so you never parse the prose:
 
         result = run_sql(query, cot=thought)
-        if agentx.is_block(result):
+        if agentx.is_block(result) and not result.held:   # held: a person did not approve it
             llm.send(str(result))   # what was wrong AND the safe path; .challenge alone lacks it
             run_sql(revised, receipt_id=result.receipt_id)
     """
     blocked = True
 
     def __new__(cls, prose, *, policy=None, challenge=None, receipt_id=None,
-                safe_path=None, retry_after=None):
+                safe_path=None, retry_after=None, held=False, no_verdict=False):
         obj = super().__new__(cls, prose)
         obj.policy = policy
         obj.challenge = challenge if challenge is not None else str(prose)
@@ -1912,6 +1955,10 @@ class AgentXBlock(str):
         # A team rule that counts calls ("at most 20 in any hour") stopped this call: the UTC time
         # the next one can run, "2026-12-07T14:32:05Z". None for every other stop.
         obj.retry_after = retry_after
+        # The call was held for a person who did not approve it, so it is not to be sent again.
+        obj.held = bool(held)
+        # Nothing decided this call (a refused key, a gateway that cannot be used): not its content.
+        obj.no_verdict = bool(no_verdict)
         return obj
 
 
@@ -1931,8 +1978,10 @@ class AgentXSecurityBlock(Exception):
     blocked = True
 
     def __init__(self, message, receipt_id=None, policy_name=None,
-                 challenge=None, safe_path=None, retry_after=None):
+                 challenge=None, safe_path=None, retry_after=None, held=False, no_verdict=False):
         super().__init__(message)
+        self.held = bool(held)              # as AgentXBlock.held
+        self.no_verdict = bool(no_verdict)  # as AgentXBlock.no_verdict
         self.receipt_id = receipt_id
         self.policy = policy_name            # canonical, mirrors AgentXBlock.policy
         self.policy_name = policy_name       # kept for backward compatibility
@@ -2015,7 +2064,9 @@ def _verify_arguments(sig, args, kwargs):
 
 
 def is_block(result) -> bool:
-    """True if a protected tool call was blocked by a security POLICY.
+    """True if a protected tool call was stopped: by a policy, held for a person who did not
+    approve it (denied, dismissed, no answer in time, or no answer possible), or given no verdict
+    (the gateway refused the key, say). The tool did not run. `.held` and `.no_verdict` say which.
 
     True for the value an untyped tool returns (`AgentXBlock`) and for a caught
     `AgentXSecurityBlock` (strictly-typed tools) — both carry `.policy` /
@@ -2148,6 +2199,7 @@ _session_stats = {
     "consecutive_strikes": {},         # <-- Repeated failures per (trace_id, tool): _adopt_strike_trace
     "circuit_breakers_tripped": 0,     # <-- Stable initialization key preserved
     "human_escalations": 0,            # <-- SURGICAL REFACTOR: Local tracker variable added
+    "unrecorded": 0,                   # rows the ledger could not write this session (db._note_lost)
     "held_not_approved": 0,            # <-- Calls held for a person and not approved (HELD rows); counted by _record_not_run
     "refused_no_verdict": 0,           # <-- Calls not run because no verdict could be had (REFUSED rows); counted by _record_not_run
     "degraded_executions": 0,          # <-- Tool calls that ran fail-open (gateway unreachable / timed out)
@@ -3505,14 +3557,18 @@ def _print_agentx_summary():
     # nothing tripped on the first screen a new user runs.
     if _session_stats.get("would_blocks_seen", 0) > 0:
         print(f" 🔍 Caught, watching:      {_session_stats['would_blocks_seen']:<3} |  "
-              f"recorded, not stopped")
+              f"{'not stopped' if _session_stats.get('unrecorded') else 'recorded, not stopped'}")
     # Conditional for the same reason as the line above, and its own label for the
     # same reason too: a rule match is neither an intercept nor an audit catch. It is a call
     # that ran and happens to be the shape a rule the reader wrote names. `_seen`, not the
     # pulse counter, so our own demo traffic still shows on the screen it was run to fill.
     if _session_stats.get("rule_matches_seen", 0) > 0:
-        print(f" 🧩 Your Rules Matched:    {_session_stats['rule_matches_seen']:<3} |  "
-              f"recorded, not stopped; a gateway that reads the file stops these")
+        print(f" 🧩 Your Rules Matched:    {_session_stats['rule_matches_seen']:<3} |  " + (
+              "not stopped" if _session_stats.get("unrecorded") else "recorded, not stopped")
+              + "; a gateway that reads the file stops these")
+    if _session_stats.get("unrecorded"):
+        print(f" ⚠️  Not recorded:          {_session_stats['unrecorded']:<3} |  "
+              f"could not be written, so not in agentx audit")
 
     # --- FIXED: Display the Human Override metrics cleanly inside the table block layout ---
     # 🔴 THE SECOND HALF OF THIS LINE WAS THE SESSION NUMBER PRINTED TWICE. It read
@@ -3936,8 +3992,12 @@ def _print_agentx_summary():
         # `agentx audit --calls`, where the row reads `ran, flagged`; it used to point here at
         # `insights`, which cannot show a call. This summary is also where `agentx insights`
         # is first named to a reader: the run that produced their first catch.
-        print(f" 💡 Audit recorded {_wb} call(s) this session that would have been blocked,")
-        print("    and let them run. See what it caught:  agentx insights")
+        if _session_stats.get("unrecorded"):
+            print(f" 💡 {_wb} call(s) this session would have been blocked, and ran.")
+            print("    See the ones that were recorded:  agentx insights")
+        else:
+            print(f" 💡 Audit recorded {_wb} call(s) this session that would have been blocked,")
+            print("    and let them run. See what it caught:  agentx insights")
     elif _session_stats["total_calls"] > 0:
         # 🔴 THE HOLE THE LADDER STILL HAD, AND IT WAS ON THE BEST SESSION WE GET: THE ONE
         # WHERE WE BLOCKED SOMETHING. Found on a founder walk-through, in a fresh directory,
@@ -4061,6 +4121,7 @@ def _print_agentx_summary():
 
     print("═"*60 + "\n")
 
+db_module.on_lost_row = lambda: _incr("unrecorded")
 atexit.register(_print_agentx_summary)
 # --------------------------
 
@@ -9816,15 +9877,20 @@ class _ExecuteTool:
     # `blank_columns` -- the sensitive identifier columns to blank by NAME in the result: the
     #   gateway's `columns_to_blank`, or the free check's own (`_keyless_blanking`). Released in
     #   audit exactly as `scrub_targets` is.
-    __slots__ = ("scrub_targets", "recorded", "screened", "unsized_write", "blank_columns")
+    # `gateway_unreachable` -- THE KEY'S GATEWAY COULD NOT BE REACHED and the call failed open:
+    #   the built-in checks screened it (so `screened` stays True and it is inventory), the
+    #   gateway's own rules never ran. Rides to the row's `gateway_unreachable` column.
+    __slots__ = ("scrub_targets", "recorded", "screened", "unsized_write", "blank_columns",
+                 "gateway_unreachable")
 
     def __init__(self, scrub_targets=None, recorded=False, screened=True,
-                 unsized_write=False, blank_columns=None):
+                 unsized_write=False, blank_columns=None, gateway_unreachable=False):
         self.scrub_targets = scrub_targets or []
         self.recorded = recorded
         self.screened = screened
         self.unsized_write = bool(unsized_write)
         self.blank_columns = list(blank_columns or [])
+        self.gateway_unreachable = bool(gateway_unreachable)
 
 
 def _audit_scope_phrase():
@@ -9916,6 +9982,9 @@ def _would_block_narration(head, body, ask=False):
         second = textwrap.fill("%s." % body, initial_indent="   ", subsequent_indent="   ", **kw)
         return "\n".join([first, second, "   To stop calls like this:"]
                          + posture_command_lines("enforce", "     "))
+    if body.endswith("could not be recorded"):
+        return first + "\n" + textwrap.fill("%s." % body, initial_indent="   ",      # nothing to see
+                                           subsequent_indent="   ", **kw)
     second = textwrap.fill("%s. See it:  agentx\u2060audit\u2060--calls" % body,
                            initial_indent="   ", subsequent_indent="   ", **kw)
     return first + "\n" + second.replace("agentx\u2060audit\u2060--calls", "agentx audit --calls")
@@ -10013,6 +10082,7 @@ def _record_would_block(trace_id, agent_id, tool_name, policy_id, policy_name, c
     names, amount, target_class, quantity = _call_shape(tool_name, arguments)
     # A WOULD_BLOCK row exists only because the posture was audit; the literal is the same
     # kind as the `in_audit=True` literal this path already carries.
+    lost_before = db_module.lost_here()
     log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, WOULD_BLOCK_STATUS,
                  arg_names=names, amount=amount, target_class=target_class,
                  quantity=quantity, posture="audit",
@@ -10028,6 +10098,9 @@ def _record_would_block(trace_id, agent_id, tool_name, policy_id, policy_name, c
     # scrub): it neither gets the ask nor uses it up.
     head, body = narration or (f"Would have stopped '{tool_name}':",
                                f"{policy_name}. {_audit_scope_phrase()}, so it ran and was recorded")
+    if db_module.lost_here() > lost_before:
+        # THIS call's row was lost (`db._note_lost` said so on stderr): the line must not claim it.
+        body = re.sub(r"\band (?:was )?recorded$", "but could not be recorded", body)
     # The summary's ask counts only the catches the command would stop, under the same rule.
     if _stoppable_by_the_command(agent_id, can_ask):
         _incr("stoppable_catches")
@@ -10384,6 +10457,12 @@ def _inventory_due(outcome):
             and not outcome.recorded)
 
 
+def _gateway_unreachable_of(outcome):
+    """Did this call run with its key's gateway unreachable (built-in checks only)? Never raises;
+    a reader for the reason `_unsized_write_of` is one."""
+    return isinstance(outcome, _ExecuteTool) and outcome.gateway_unreachable
+
+
 def _unsized_write_of(outcome):
     """Did the gateway say it could not size this write? Never raises.
 
@@ -10477,7 +10556,7 @@ def _adopted_rule_outcome_keyless(agent_id, tool_name, arguments):
 
 
 def _record_inventory(trace_id, agent_id, tool_name, arguments, in_audit, description=None,
-                      unsized_write=False, dest_args=None):
+                      unsized_write=False, dest_args=None, gateway_unreachable=False):
     """P-92: record ONE call we had NO opinion about. Best-effort; never raises.
 
     🔴 `unsized_write` IS THE ONE EXCEPTION TO THE SENTENCE ABOVE, AND IT IS NOT AN OPINION
@@ -10515,7 +10594,8 @@ def _record_inventory(trace_id, agent_id, tool_name, arguments, in_audit, descri
                     matched_rule=matched, uncompared_rule=uncompared,
                     row_cap=row_cap_for_arguments(arguments),
                     reversibility=reversibility_for_arguments(arguments),
-                    unsized_write=unsized_write, dest_arguments=dest_args)
+                    unsized_write=unsized_write, dest_arguments=dest_args,
+                    gateway_unreachable=gateway_unreachable)
     except Exception:
         # Deliberately silent, unlike the would-block narration. This runs on EVERY passing
         # call, so a per-call complaint would turn one broken ledger into thousands of lines
@@ -10639,7 +10719,8 @@ def _audit_release(outcome, trace_id, agent_id, tool_name, arguments=None, descr
                 _record_inventory(trace_id, agent_id, tool_name, arguments, in_audit=True,
                                   description=description,
                                   unsized_write=_unsized_write_of(outcome),
-                                  dest_args=dest_args)
+                                  dest_args=dest_args,
+                                  gateway_unreachable=_gateway_unreachable_of(outcome))
             return outcome
         _record_would_block(
             trace_id, agent_id, tool_name, "local-dlp", "Local DLP (PII scrub)",
@@ -10691,7 +10772,7 @@ def _audit_release(outcome, trace_id, agent_id, tool_name, arguments=None, descr
         # action item, it belongs on the ops-alertable channel next to the fail-open banner,
         # and the exception message we would otherwise discard is the actionable part.
         _print_banner(
-            "[AgentX] AUDIT: '%s' could not be evaluated (%s). The call RAN and is recorded "
+            "[AgentX] AUDIT: '%s' could not be evaluated (%s). The call RAN and is counted "
             "as a FAULT, not a detection — it is NOT in your audit findings. An unevaluated "
             "call is not a clean one; fix this before trusting the report.",
             tool_name, outcome)
@@ -10981,10 +11062,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             max_allowed_turns = _max_cognitive_turns()
 
             # --- TRACE ID LOGIC ---
-            current_trace_id = trace_id_var.get()
-            if not current_trace_id:
-                # Auto-start a secure telemetry session if uninitialized
-                current_trace_id = start_secure_session()
+            # Auto-start a session if none is in force (one per process under `agentx run`).
+            current_trace_id = _session_for_call()
 
             # --- STRIKE STATE: ONE COUNT PER (TRACE, TOOL) ---
             # From here `strike_key` is this run's own key for the tool, so a prior session's
@@ -11042,7 +11121,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             def _deliver_challenge(target_receipt_id: str, target_policy_name: str,
                                    challenge_text: str, *, safe_path: str = None,
                                    is_circuit_breaker: bool = False, instruction: str = None,
-                                   retry_after: str = None):
+                                   retry_after: str = None, no_verdict: bool = False):
                 """Assemble the model-facing block string (ONE wrapper for every path, via
                 _format_block_payload) and route it by the developer's function signature to
                 prevent type crashes.
@@ -11072,6 +11151,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                         receipt_id=target_receipt_id,
                         safe_path=safe_path,
                         retry_after=retry_after,
+                        no_verdict=no_verdict,
                     )
 
                 # If strictly typed, raise to prevent framework validation crashes
@@ -11082,6 +11162,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     challenge=challenge_text,
                     safe_path=safe_path,
                     retry_after=retry_after,
+                    no_verdict=no_verdict,
                 )
             
             # =========================================================
@@ -11869,6 +11950,10 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
 
             # Bound once for both lists below (review: the bind ran twice per call).
             _dest_args = _destination_arguments(_func_sig, args, kwargs)
+            # This call's own id, so how it ends can be reported on the next check (`client.py`).
+            _call_id = new_call_id()
+            if call_state is not None:
+                call_state["call_id"] = _call_id
             eval_res = _client.evaluate_intent(
                 agent_id=agent_id,
                 query=query,
@@ -11927,6 +12012,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 # This wrapper stops a watched call when the gateway says the key enforces (the
                 # `key_posture` check below), so it says so; a direct client caller does not.
                 obeys_posture=True,
+                call_id=_call_id,
             )
             if isinstance(eval_res, dict) and eval_res.get("reason") == "no_api_key":
                 _say_number_rule_needs_a_gateway(func_name)
@@ -12139,6 +12225,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                                 "The action was NOT executed. Do not retry blindly; wait for the engine "
                                 "to recover or escalate to a human operator."
                             ),
+                            no_verdict=True,
                         )
 
                 # FAIL OPEN (default), gateway expected but unreachable: genuinely
@@ -12186,7 +12273,10 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 # unscreened case is a shield fail-open, and `shield_did_not_run` is what
                 # carries it: TRUE only when the shield threw or was bypassed outright, in
                 # which case not even the deterministic floor looked at this call.
-                return _ExecuteTool(screened=not (shield_did_not_run or nothing_to_screen))
+                # The row says how far it was checked: the built-in checks only, the gateway's
+                # rules not at all (db's `gateway_unreachable` column; CI counts it).
+                return _ExecuteTool(screened=not (shield_did_not_run or nothing_to_screen),
+                                    gateway_unreachable=True)
 
             # 1. Check for the Unified Gateway's Block Signal
             if isinstance(eval_res, dict) and eval_res.get("error") == "AgentX Policy Violation":
@@ -12393,6 +12483,21 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                               eval_res.get("policy_triggered") or "Human Approval Required")
 
                 receipt_id = eval_res.get("receipt_id")
+
+                def _not_approved(words):
+                    """What a held call that did not run hands back: a block, like any other stop, so
+                    `is_block()` is True and a strictly typed tool raises. It was a plain string, and
+                    code that checked only `is_block()` took a denied refund for a paid one. The text
+                    is the same JSON as before, for code that reads it."""
+                    text = json.dumps(words)
+                    safe = eval_res.get("safe_path")
+                    parts = dict(receipt_id=receipt_id, held=True, safe_path=safe if isinstance(safe, str) else None,
+                                 challenge=words.get("instruction") or words["error"])
+                    held_for = eval_res.get("policy_triggered") or "Human Approval Required"
+                    if _a_string_fits_the_return_type(func, _func_sig):
+                        return AgentXBlock(text, policy=held_for, **parts)
+                    raise AgentXSecurityBlock(text, policy_name=held_for, **parts)
+
                 # A door that cannot wait (the MCP client: its client may time out in seconds)
                 # is answered now. The call is not run; the held row above says so.
                 if _door("no_hold_wait"):
@@ -12472,7 +12577,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                                 
                             elif current_status == "DENIED":
                                 print("\n❌ [AgentX SDK] The held call was denied.")
-                                return json.dumps({
+                                return _not_approved({
                                     "error": "AgentX Human Override Denied",
                                     "instruction": _with_safe_alternative(
                                         "This action was denied while it was held. Do not retry "
@@ -12502,14 +12607,14 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                                 print("\n🔁 [AgentX SDK] The held call was replaced by a later "
                                       "retry of the same payment, which waits for a person "
                                       "instead. This call did not run.")
-                                return json.dumps({
+                                return _not_approved({
                                     "error": "AgentX Held Call Replaced",
                                     "instruction": "The same payment was sent again while this call was held, and that later call now carries it and waits for a person. This call did not run: treat it as not run, and do not send it again."
                                 })
                             elif current_status == "DISMISSED":
                                 print("\n🗂️ [AgentX SDK] The held call was dismissed "
                                       "without being approved.")
-                                return json.dumps({
+                                return _not_approved({
                                     "error": "AgentX Human Escalation Dismissed",
                                     "instruction": _with_safe_alternative(
                                         "This held action was dismissed without being approved. "
@@ -12519,7 +12624,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                                 
                         elif status_check.status_code == 401:
                             print(f"\n❌ [AgentX SDK] Auth Error: Gateway rejected polling request.")
-                            return json.dumps({"error": "Unauthorized Polling"})
+                            return _not_approved({"error": "Unauthorized Polling"})
 
                         elif status_check.status_code == 403:
                             # 🔴 A REFUSAL IS TERMINAL, NOT TRANSIENT, AND THIS LOOP USED TO READ
@@ -12574,7 +12679,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                             print("   The action was NOT executed. Waiting longer cannot change "
                                   "this; the request was refused, not unanswered.")
                             _expire_escalation(_client.gateway_url, receipt_id, headers)
-                            return json.dumps({
+                            return _not_approved({
                                 "error": "AgentX Human Approval Unavailable",
                                 "instruction": "This gateway refuses to report human-approval status, so the escalation can never be answered here and the action did not run. Do not retry the same call: either find an alternative path that does not need approval, or tell the user this action requires a human reviewer on a gateway that provides one."
                             })
@@ -12601,7 +12706,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     # said "report that it is waiting on a human", but `_expire_escalation`
                     # above has just closed the item, so nobody is waiting on anything and no
                     # queue holds it. Same instruction as a denial, because it is the same state.
-                    return json.dumps({
+                    return _not_approved({
                         "error": "AgentX Human Escalation Timed Out",
                         "instruction": (
                             f"No person decided within {max_poll_seconds}s, so this action was "
@@ -12710,10 +12815,18 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                         return verdict
                 # The client's reason when it gave one (an unusable address, a refused key),
                 # else an answer this decorator does not know. TS's words for both.
-                _mark_not_run(db_module.REFUSED_STATUS,
-                              (eval_res.get("cause") if isinstance(eval_res, dict) else None)
-                              or "Unrecognised gateway answer")
-                return f"AgentX System Error: {error_detail}"
+                cause = ((eval_res.get("cause") if isinstance(eval_res, dict) else None)
+                         or "Unrecognised gateway answer")
+                _mark_not_run(db_module.REFUSED_STATUS, cause)
+                # A block, as every other call that did not run: a plain string here had code that
+                # checks only `is_block()` take a refused key for a paid refund. The text is the same.
+                # WATCHING, it is returned whatever the tool's type: `_audit_release` knows a fault by
+                # this text and lets the call run, and an exception it would file as a catch.
+                text = f"{_SYSTEM_ERROR_PREFIX} {error_detail}"
+                said = str(error_detail or "The gateway gave no verdict.")
+                if enforcement_level == "audit" or _a_string_fits_the_return_type(func, _func_sig):
+                    return AgentXBlock(text, policy=cause, challenge=said, no_verdict=True)
+                raise AgentXSecurityBlock(text, policy_name=cause, challenge=said, no_verdict=True)
 
         def _apply_scrub(result, decision):
             """Apply any PII scrub to an already-computed tool result. The SINGLE
@@ -12964,7 +13077,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                                       _bound_arguments(_func_sig, args, kwargs),
                                       in_audit=False, description=_func_doc,
                                       unsized_write=_unsized_write_of(outcome),
-                                      dest_args=_destination_arguments(_func_sig, args, kwargs))
+                                      dest_args=_destination_arguments(_func_sig, args, kwargs),
+                                      gateway_unreachable=_gateway_unreachable_of(outcome))
                 return outcome
             try:
                 outcome = _decide(args, kwargs, call_state)
@@ -12984,7 +13098,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                                       _bound_arguments(_func_sig, args, kwargs),
                                       in_audit=False, description=_func_doc,
                                       unsized_write=_unsized_write_of(outcome),
-                                      dest_args=_destination_arguments(_func_sig, args, kwargs))
+                                      dest_args=_destination_arguments(_func_sig, args, kwargs),
+                                      gateway_unreachable=_gateway_unreachable_of(outcome))
                 return outcome
             # Trace read AFTER the core runs: _decide auto-starts the session when the
             # caller had none, so reading it first would file the record under "".
@@ -13043,6 +13158,14 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     or runs_module.keeping_values()
             except Exception:
                 return False
+
+        def _note_outcome(call_state, outcome, exc=None):
+            """How the call ended, for the next check sent with the key that checked it
+            (`client.note_outcome`). Only a call the gateway checked has an id. Never raises."""
+            try:
+                note_outcome((call_state or {}).get("call_id"), outcome, exc)
+            except Exception:
+                pass
 
         def _note_result(call_state, raw, ok, link=None, note=None):
             """What the tool returned, as its shape and record link, onto the rows this call's
@@ -13137,6 +13260,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     # reading the answer): noted, marked, so its record is not a change with no
                     # call behind it.
                     _note_result(call_state, exc, False)
+                    _note_outcome(call_state, "error", exc)
                     _note_run(args, kwargs, None, type(exc).__name__, at)
                     raise
                 found = _found(raw) if _wants_result(call_state) else None
@@ -13145,8 +13269,10 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 try:
                     unconfirmed = _read_back(args, kwargs, raw)
                 except AgentXUnconfirmedError as exc:
+                    _note_outcome(call_state, "unconfirmed")
                     _note_run(args, kwargs, exc.reason, at=at, found=found)
                     raise
+                _note_outcome(call_state, "ok" if unconfirmed is None else "unconfirmed")
                 _note_run(args, kwargs, _read_back_word(unconfirmed), at=at, found=found)
                 if unconfirmed is not None:
                     return unconfirmed
@@ -13166,8 +13292,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 # recovery (#115 finding 1). Setting it here makes the trace persist
                 # across sequential awaits in this task AND be seen by the awaited tool
                 # body below — restoring parity with the sync path (also #115 finding 5).
-                if not trace_id_var.get():
-                    start_secure_session()
+                _session_for_call()
                 # Run the BLOCKING decision core (gateway call + bounded HITL poll (_HITL_DEFAULT_SECONDS))
                 # on a DEDICATED bounded pool, NOT asyncio's default executor, so it
                 # can never starve the host app's own run_in_executor / to_thread
@@ -13198,10 +13323,12 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                         # Cancelled mid-call (a timeout around the agent): its work may have
                         # landed, so it is noted as raised.
                         _note_result(call_state, "CancelledError", False)
+                        _note_outcome(call_state, "cancelled")
                         _note_cancelled(args, kwargs, None, "CancelledError", at)
                         raise
                     except Exception as exc:
                         _note_result(call_state, exc, False)
+                        _note_outcome(call_state, "error", exc)
                         await _note_run_async(args, kwargs, None, type(exc).__name__, at)
                         raise
                     found = _found(raw) if _wants_result(call_state) else None
@@ -13220,6 +13347,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                         # known instead of "the caller was told".
                         _say_could_not_check("it was cancelled before it finished",
                                              "Whether the change held is unknown.")
+                        _note_outcome(call_state, "unconfirmed")
                         try:
                             # The shape and posture now, as the call had them; only the write waits,
                             # and the call's arguments are not kept waiting with it. write_soon does
@@ -13235,8 +13363,10 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                         _note_cancelled(args, kwargs, "could_not_check", None, at)
                         raise
                     except AgentXUnconfirmedError as exc:
+                        _note_outcome(call_state, "unconfirmed")
                         await _note_run_async(args, kwargs, exc.reason, at=at, found=found)
                         raise
+                    _note_outcome(call_state, "ok" if unconfirmed is None else "unconfirmed")
                     await _note_run_async(args, kwargs, _read_back_word(unconfirmed), at=at,
                                           found=found)
                     if unconfirmed is not None:
@@ -13247,6 +13377,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                     _remember_flow_values(_func_name, result, returns_sensitive)
                     return result
                 return decision
+            async_wrapper.__agentx_protected__ = True
             return async_wrapper
 
         @functools.wraps(func)
@@ -13260,5 +13391,8 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                 db_module.end_call_rows(rows_token)
             call_state["rows"] = rows
             return _finish_sync(decision, args, kwargs, call_state)
+        # Marked, so `agentx run` does not check a framework tool around this function again
+        # (framework_tools.already_protected).
+        wrapper.__agentx_protected__ = True
         return wrapper
     return decorator

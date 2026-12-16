@@ -5,6 +5,7 @@ import uuid
 import warnings
 import threading
 import urllib.parse
+import re
 import requests
 
 from . import envfile
@@ -56,6 +57,90 @@ EVALUATE_TIMEOUT_S = 30.0
 # suppress.
 CLIENT_CONTEXT_VERSION = 1
 SHIELD_MATCHED_MAX_LEN = 64
+
+# ---- how each call ended, sent with the next check ---------------------------------------------
+# A call the gateway allowed carries an id of its own (`call_id`, random, nothing else in it).
+# When the tool returns, how it ended waits here and rides on the next check sent with the SAME
+# key, so it never lands in another account after `use_key()`: there is no request of its own.
+# One that is still waiting when the process exits is never sent, and the gateway counts that call
+# as "outcome not known". Sent: `ok`, `error` with the exception's class name only (never its
+# message, the result, or a module path, which can name a customer's own code), `cancelled`, and
+# `unconfirmed` (a `verify=` read-back that did not confirm the call). A tool that returns an error
+# value instead of raising ended `ok` as far as anything here can tell.
+OUTCOMES = ("ok", "error", "cancelled", "unconfirmed")
+OUTCOMES_WAITING_MAX = 200        # per key; past it the oldest are dropped
+OUTCOME_ERROR_CLASS_MAX = 100
+CALL_ID_MAX = 32
+_CALLS_SENT_MAX = 1000
+_outcomes_lock = threading.Lock()
+_outcomes_waiting = {}            # (gateway URL, key fingerprint) -> [outcome, ...]
+_calls_sent = {}                  # call_id -> (gateway URL, key fingerprint), oldest first
+
+
+def new_call_id():
+    """A fresh id for one call: random, and nothing about the call is in it."""
+    return uuid.uuid4().hex[:16]
+
+
+def _outcome_queue_key(gateway_url, api_key):
+    import hashlib
+    return (gateway_url, hashlib.sha256(str(api_key).encode("utf-8")).hexdigest()[:16])
+
+
+def _error_class(exc):
+    """The exception's class name and nothing else: no module path, no message. Characters that
+    cannot be in a Python name are dropped, so the value stays a name."""
+    try:
+        name = type(exc).__name__
+    except Exception:
+        return None
+    name = "".join(ch for ch in str(name) if ch.isalnum() or ch == "_")
+    return name[:OUTCOME_ERROR_CLASS_MAX] or None
+
+
+def note_outcome(call_id, outcome, exc=None):
+    """How a call the gateway saw ended, kept to ride on the next check sent with the key that
+    checked it. A call id this process never sent to a gateway is ignored. Never raises."""
+    try:
+        if not call_id or outcome not in OUTCOMES:
+            return
+        with _outcomes_lock:
+            where = _calls_sent.pop(call_id, None)
+            if where is None:
+                return
+            entry = {"call_id": call_id, "outcome": outcome}
+            if outcome == "error":
+                name = _error_class(exc)
+                if name:
+                    entry["error_class"] = name
+            waiting = _outcomes_waiting.setdefault(where, [])
+            waiting.append(entry)
+            del waiting[:-OUTCOMES_WAITING_MAX]
+    except Exception:
+        pass
+
+
+def _take_outcomes(where):
+    with _outcomes_lock:
+        return _outcomes_waiting.pop(where, [])
+
+
+def _put_back_outcomes(where, entries):
+    """Outcomes a check took and did not deliver go back ahead of any that arrived since. The
+    gateway counts each call's outcome once, so a copy it did store is not counted twice."""
+    if not entries:
+        return
+    with _outcomes_lock:
+        waiting = _outcomes_waiting.setdefault(where, [])
+        waiting[:0] = entries
+        del waiting[:-OUTCOMES_WAITING_MAX]
+
+
+def _remember_call_sent(call_id, where):
+    with _outcomes_lock:
+        _calls_sent[call_id] = where
+        while len(_calls_sent) > _CALLS_SENT_MAX:
+            del _calls_sent[next(iter(_calls_sent))]
 # Bounded for the same reason `shield_matched` is, and the gateway re-bounds it independently:
 # this value is fed to every regex floor on the paid path, so an arbitrarily large one is a cost
 # the sender can impose on the receiver. Generous enough for any real statement -- a query longer
@@ -211,6 +296,27 @@ def _unusable_gateway_url(url):
     return None
 
 
+def _refused_request(status, detail):
+    """The gateway, or something in front of it, refused the request: not an outage, so the tool does not run."""
+    return {"status": "ERROR", "cause": "Gateway refused the request",
+            "message": f"AgentX gateway request was rejected "
+                       f"(HTTP {status}). Either this gateway does not "
+                       f"serve this request, or something in front of it refused the "
+                       f"credential. Not an outage: the tool was NOT run, and "
+                       f"retrying will not help. See the detail below.",
+            "detail": (detail or "")[:300]}
+
+
+def _proxy_refusal(error):
+    """403 or 407 when the proxy this machine is set to use refused the connection, else None. For an https
+    gateway the proxy answers before the gateway is reached, so it arrives as a failed connection. A proxy
+    that is down, or answers 502, is an outage."""
+    if not isinstance(error, requests.exceptions.ProxyError):
+        return None
+    found = re.search(r"Tunnel connection failed: (403|407)\b", str(error))
+    return int(found.group(1)) if found else None
+
+
 class AgentXClient:
     def __init__(self, gateway_url=None):
         # 🔴 `AGENTX_GATEWAY_URL` IS READ HERE, AND UNTIL NOW IT WAS NOT READ ANYWHERE IN THIS
@@ -279,7 +385,9 @@ class AgentXClient:
                         statement_text=None, dest_hosts=None, watch_source=None,
                         rule_args=None, dest_domains=None, environment=None, obeys_posture=False,
                         credentials=None, credential_refs=None, environments=None,
-                        environment_why=None, environment_declared=None):
+                        environment_why=None, environment_declared=None, call_id=None):
+        # `call_id`: given by the decorator, which reports how the call ended (`note_outcome`);
+        # a direct caller that does not report outcomes leaves it out, and its checks carry none.
         # `tool` is APPENDED, after the deprecated `strike_count`, not slotted in beside
         # the fields it belongs with. `strike_count` is retained precisely so existing
         # direct callers do not break, and inserting ahead of it would hand a caller
@@ -600,9 +708,27 @@ class AgentXClient:
                     # words (gateway.ts `cause`), so the two ledgers read alike.
                     "cause": "Gateway address unusable"}
 
+        # This call's id, and how earlier calls checked with this key ended. Facts about calls,
+        # so they ride in `client_context`; the version does not move for new keys (see above).
+        outcomes_taken, outcome_key, delivered = [], None, False
+        if call_id:
+            outcome_key = _outcome_queue_key(self.gateway_url, api_key)
+            outcomes_taken = _take_outcomes(outcome_key)
+            context = payload.setdefault("client_context", {"v": CLIENT_CONTEXT_VERSION})
+            context["call_id"] = str(call_id)[:CALL_ID_MAX]
+            context["sends_outcomes"] = True
+            if outcomes_taken:
+                context["outcomes"] = outcomes_taken
+
+        # This call's id is remembered before the request: a held call answers 202 and runs later,
+        # and a gateway that timed out or failed may still have recorded the call. An outcome for a
+        # call the gateway never recorded is skipped there.
+        if call_id:
+            _remember_call_sent(str(call_id)[:CALL_ID_MAX], outcome_key)
+
         try:
             response = requests.post(
-                f"{self.gateway_url}/v1/evaluate", 
+                f"{self.gateway_url}/v1/evaluate",
                 json=payload,
                 headers=headers,
                 timeout=EVALUATE_TIMEOUT_S  # Bounds a real gateway hang while surviving cold
@@ -610,6 +736,9 @@ class AgentXClient:
                                             # can exceed 15s). Forwarded above so the gateway
                                             # can fit its judge inside it — see P-157.
             )
+            # A gateway that answered with a verdict (200, or 202 for a hold) read the outcomes.
+            # Anything else: they wait for the next check (the gateway counts each one once).
+            delivered = response.status_code in (200, 202)
             # AUTH IS NOT AVAILABILITY, and the availability contract must not swallow it.
             # 401 was always a hard error; review found the new non-verdict gate below had
             # quietly annexed the rest of the class. An SSO proxy in front of the gateway
@@ -649,13 +778,7 @@ class AgentXClient:
                 out = {"status": "ERROR", "message": "Invalid AgentX API Key.",
                        "cause": "Invalid AgentX API Key"}
             elif response.status_code in (403, 407):
-                out = {"status": "ERROR", "cause": "Gateway refused the request",
-                       "message": f"AgentX gateway request was rejected "
-                                  f"(HTTP {response.status_code}). Either this gateway does not "
-                                  f"serve this request, or something in front of it refused the "
-                                  f"credential. Not an outage: the tool was NOT run, and "
-                                  f"retrying will not help. See the detail below.",
-                       "detail": (response.text or "")[:300]}
+                out = _refused_request(response.status_code, response.text)
             else:
                 out = None
             if out is not None:
@@ -787,7 +910,10 @@ class AgentXClient:
                 result["reasoning_enabled"] = (hdr == "1")
             return result
 
-        except requests.exceptions.ConnectionError:
+        except requests.exceptions.ConnectionError as e:
+            refused = _proxy_refusal(e)
+            if refused:
+                return _refused_request(refused, "The proxy this machine uses refused the connection.")
             # Gateway is unreachable (down / not routable). The in-process Layer 0
             # offline shield still guards deterministic keyword threats — only the
             # gateway's neural/CoT semantic checks are skipped. Signal fail-open.
@@ -816,6 +942,9 @@ class AgentXClient:
             # should be loud rather than silently degraded into "gateway unavailable".
             return {"status": "ERROR", "message": f"AgentX unexpected error: {e}",
                     "cause": "Request could not be built"}
+        finally:
+            if not delivered:
+                _put_back_outcomes(outcome_key, outcomes_taken)
 
     def register_incident(self, agent_id, query, chain_of_thought, policy_id,
                           policy_name, challenge_issued, trace_id=None, tool=None,

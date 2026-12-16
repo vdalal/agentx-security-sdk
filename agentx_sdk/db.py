@@ -298,12 +298,19 @@ def read_only_uri(path):
     return pathlib.Path(os.path.abspath(path)).as_uri() + "?mode=ro"
 
 
+# The agent ids `agentx run` (and `instrument()`) writes: the MCP client patch's
+# (mcp_client.AGENT_ID) and the frameworks' (framework_tools LANGCHAIN, OPENAI_AGENTS, CREWAI;
+# LangGraph's tools are LangChain's). Written here so a reader imports no framework code.
+AGENTX_RUN_AGENT_IDS = ("mcp_client", "langchain", "openai_agents", "crewai")
+
+
 def door_counts(db_path=None):
     """The reader's own rows (ours excluded), split by the door that wrote them, or None when
     the ledger cannot be read.
 
     {"claude_code": rows the Claude Code hook wrote, "code": every other row of theirs,
-     "agentx_run": the part of "code" the MCP client patch wrote (`agentx run`, `instrument()`)}
+     "agentx_run": the part of "code" `agentx run` or `instrument()` wrote, for MCP calls and
+     framework tools alike}
 
     The audit screen picks its instructions from it: a Claude Code reader turns blocking on
     where they start `claude`, and has no tool function to wrap; an `agentx run` reader starts
@@ -318,12 +325,12 @@ def door_counts(db_path=None):
     marks = ",".join("?" for _ in HOOK_AGENT_IDS)
     sql = ("SELECT COALESCE(SUM(agent_id IN (%s)), 0), "
            "COALESCE(SUM(agent_id IS NULL OR agent_id NOT IN (%s)), 0), "
-           "COALESCE(SUM(agent_id = 'mcp_client'), 0) "
-           "FROM event_log WHERE %s" % (marks, marks, theirs))
+           "COALESCE(SUM(agent_id IN (%s)), 0) "
+           "FROM event_log WHERE %s" % (marks, marks, ",".join("?" for _ in AGENTX_RUN_AGENT_IDS), theirs))
     try:
         conn = calls_view(sqlite3.connect(read_only_uri(path), uri=True))
         try:
-            row = conn.execute(sql, list(HOOK_AGENT_IDS) * 2 + params).fetchone()
+            row = conn.execute(sql, list(HOOK_AGENT_IDS) * 2 + list(AGENTX_RUN_AGENT_IDS) + params).fetchone()
         finally:
             conn.close()
     except sqlite3.Error:
@@ -358,6 +365,56 @@ def is_our_agent(agent_id):
 # Kept as the old name so nothing that imported it breaks mid-change; the meaning is now
 # "ours", which is why the definition moved. Remove once no caller uses it.
 is_demo_agent = is_our_agent
+
+
+def make_folder(path):
+    """Create the folder a ledger is to be written in. `AGENTX_LEDGER_PATH=records/acme.db` with no
+    `records` folder recorded nothing: SQLite makes the file, never its folder. For writers only, so
+    reading a ledger still creates nothing. Never raises: the write that follows says why it failed."""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    except OSError:
+        pass
+
+
+# A row that could not be written. Each outage speaks for itself: said when writes start to fail and, with
+# how many are missing, when one lands again. A flag kept for the life of the process had a server whose
+# disk was full for a minute call its record incomplete for ever.
+_outage = 0                             # rows lost since the last one that landed
+_lost_here = threading.local()          # rows this thread has lost, for `lost_here`
+on_lost_row = None                      # decorators counts them for its session summary
+
+
+def lost_here():
+    """How many rows this thread could not write. Whether ONE call's row was lost is whether this moved
+    across its `log_intercept`: a None from that is not proof, and another thread's loss is not this call's."""
+    return getattr(_lost_here, "rows", 0)
+
+
+def _note_lost(exc):
+    global _outage
+    _lost_here.rows = lost_here() + 1
+    _outage += 1
+    try:
+        if _outage == 1:
+            _notice("⚠️ [AgentX SDK] Could not write to the local record, %s (%s). Calls are still "
+                    "checked, but not recorded until this is fixed." % (os.path.abspath(DB_PATH), exc))
+        if on_lost_row is not None:
+            on_lost_row()
+    except Exception:
+        pass
+
+
+def _note_landed():
+    global _outage
+    if not _outage:
+        return
+    lost, _outage = _outage, 0
+    try:
+        _notice("✅ [AgentX SDK] The local record can be written again. %s missing from it."
+                % ("1 entry is" if lost == 1 else "%d entries are" % lost))
+    except Exception:
+        pass
 
 
 def _connect(path=None):
@@ -708,6 +765,7 @@ def _write_connection():
     if _write_conn is not None and _write_conn_path == path:
         return _write_conn
     _close_write_connection()
+    make_folder(path)
     conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False)
     _write_conn_fast = False
     try:
@@ -1031,7 +1089,21 @@ _EVENT_LOG_COLUMNS = [
     # tool, or the decorator's `record_id=`. Written after the call with the result shape. NULL
     # when the result named no record id. Appended at the END.
     ("record_link",          "TEXT"),
+    # --- WHICH `agentx run --fail-on-catch` RUN MADE IT -------------------------------------
+    # A random id `agentx run` sets for its command in CI mode (AGENTX_RUN_ID), on every row any
+    # of the command's processes writes, so the run counts its own catches and never an earlier
+    # run's in the same folder. NULL outside that mode. Appended at the END.
+    ("run_id",               "TEXT"),
+    # --- CHECKED BY THE BUILT-IN CHECKS ONLY, THE GATEWAY UNREACHABLE --------------------------
+    # 1 on a call that ran while this install's key had a gateway that could not be reached
+    # (fail-open): the built-in checks screened it and had no objection, and the gateway's own
+    # rules never ran. The status stays what it was (the call ran, and is in the inventory);
+    # this says how far it was checked. `agentx run --fail-on-catch` counts it as a catch, and
+    # `agentx audit` and the evidence file say it. NULL otherwise. Appended at the END.
+    ("gateway_unreachable",  "INTEGER"),
 ]
+
+RUN_ID_ENV = "AGENTX_RUN_ID"
 
 RESULT_FIELDS_MAX = 20
 
@@ -1509,6 +1581,7 @@ def init_db():
     if not ensure_ledger_current():
         return
 
+    make_folder(DB_PATH)
     try:
         with _connection() as conn:
             conn.execute(_CREATE_EVENT_LOG_SQL)
@@ -2876,6 +2949,71 @@ _INVENTORY_SQL = """
 """.replace("{ours}", _our_agents_clause()[0])
 
 _INVENTORY_PARAMS = tuple(_our_agents_clause()[1]) + (INVENTORY_STATUS,)
+
+
+# Node's words for its UNCHECKED and FAULT calls, with what Python still did: the fail-open branch
+# is taken on a refused connection, a timeout, a 5xx and a reply that is not a verdict alike.
+GATEWAY_UNREACHABLE_LINE = ("%s ran with the built-in checks only: your gateway could not "
+                            "be reached, or answered with an error, so its rules did not run.")
+
+
+def count_run(path, run_id, unreachable_kind):
+    """{status: calls} one `agentx run --fail-on-catch` run recorded (its `run_id`), or None when the
+    record cannot be read. {} with no record. Read-only, and calls only: a server event (an MCP
+    server changing its tools) is not a call, so a run that recorded only one reads "no call".
+    A call that ran with its key's gateway unreachable is counted as `unreachable_kind`, never as
+    the status it ran under."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        conn = calls_view(sqlite3.connect(read_only_uri(path), uri=True, timeout=10))
+        try:
+            # A record written only by an agentx-security-sdk older than 0.6.4 has no run_id column
+            # (or no event_log yet): no call of this run is in it, which is "no call recorded" and
+            # says why, not "could not be read" on every job.
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(event_log)")}
+            if "run_id" not in cols:
+                return {}
+            kind = "status"
+            if "gateway_unreachable" in cols:
+                kind = "CASE WHEN gateway_unreachable = 1 THEN ? ELSE status END"
+            params = ((unreachable_kind,) if "gateway_unreachable" in cols else ()) + (run_id,)
+            rows = conn.execute("SELECT %s AS kind, COUNT(*) FROM event_log WHERE run_id = ? "
+                                "GROUP BY kind" % kind, params).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return {status: n for status, n in rows}
+
+
+def gateway_unreachable_line(n):
+    """The sentence for `n` such calls, counted the way the audit screen counts ("1,234 calls")."""
+    return GATEWAY_UNREACHABLE_LINE % ("1 call" if n == 1 else "{:,} calls".format(n))
+
+
+def count_gateway_unreachable(path=None, exclude_agents=None):
+    """How many recorded calls ran while this install's key had a gateway that could not be
+    reached or answered with an error: the built-in checks screened them, the gateway's rules
+    never did (the `gateway_unreachable` column). 0 on a ledger older than the column, and on no
+    ledger at all. Never raises, and never creates a file: it reads read-only, as a reader must."""
+    path = path or DB_PATH
+    if not os.path.exists(path):
+        return 0
+    excluded = [a for a in (exclude_agents or []) if a]
+    frag, frag_params = _exclude_agents_fragment(excluded)
+    try:
+        conn = calls_view(sqlite3.connect(read_only_uri(path), uri=True))
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(event_log)")}
+            if "gateway_unreachable" not in cols:
+                return 0
+            return conn.execute("SELECT COUNT(*) FROM event_log WHERE gateway_unreachable = 1" + frag,
+                                tuple(frag_params)).fetchone()[0] or 0
+        finally:
+            conn.close()
+    except Exception:
+        return 0
 
 
 def get_unprotected_tools(path=None, exclude_agents=None):
@@ -5636,7 +5774,8 @@ def _bump_audit_counters(tool_name, stats, in_audit):
 def record_call(trace_id, agent_id, tool_name, arguments=None, stats=None, stats_lock=None,
                 in_audit=False, description=None, matched_rule=None, uncompared_rule=None,
                 row_cap=None, reversibility=None, unsized_write=False, declared_args=None,
-                dest_arguments=None, model=None, session_id=None, turn_id=None):
+                dest_arguments=None, model=None, session_id=None, turn_id=None,
+                gateway_unreachable=False):
     """P-92: record ONE call that passed, in ANY posture. Best-effort, never raises. Returns the
     row's id, or None when nothing was written.
 
@@ -5755,7 +5894,8 @@ def record_call(trace_id, agent_id, tool_name, arguments=None, stats=None, stats
                       declared_args),
                   dest_domains=_dest_domains_value(
                       arguments if dest_arguments is None else dest_arguments),
-                  model=model, session_id=session_id, turn_id=turn_id)
+                  model=model, session_id=session_id, turn_id=turn_id,
+                  gateway_unreachable=gateway_unreachable)
 
 
 def _task_model():
@@ -6136,7 +6276,9 @@ def log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, status,
                   arg_names=None, amount=0.0, target_class=None, challenge_issued=None,
                   quantity=0.0, posture=None, rule_uncompared=None, row_cap=None,
                   reversibility=None, dest_hosts=None, dest_domains=None, model=None,
-                  session_id=None, turn_id=None):
+                  session_id=None, turn_id=None, gateway_unreachable=False):
+    # `gateway_unreachable`: the call ran checked by the built-in checks only, its key's gateway
+    # unreachable (the `gateway_unreachable` column).
     # `model`: the provider's model label. None reads the one the running turn declared
     # (`agentx_sdk.turn(model=...)`), so every door that writes through here carries it.
     if model is None:
@@ -6268,7 +6410,9 @@ def log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, status,
                     # `_marks` and nowhere else. The shape-only rung (no marks) keeps the
                     # shape on a ledger that predates every mark column; the legacy insert
                     # below the loop is the last resort, and its error still propagates.
-                    _marks = (("turn_id", turn_id), ("session_id", session_id),
+                    _marks = (("gateway_unreachable", 1 if gateway_unreachable else None),
+                              ("run_id", (os.environ.get(RUN_ID_ENV) or "").strip()[:64] or None),
+                              ("turn_id", turn_id), ("session_id", session_id),
                               ("model", model), ("dest_domains", dest_domains), ("dest_hosts", dest_hosts),
                               ("reversibility", reversibility),
                               ("row_cap", row_cap), ("rule_uncompared", rule_uncompared))
@@ -6328,8 +6472,11 @@ def log_intercept(trace_id, agent_id, tool_name, policy_id, policy_name, status,
                 # next write reopens and can recover, which is the behaviour this path had before.
                 _close_write_connection()
                 raise
-    except Exception:
-        pass
+    except Exception as exc:
+        if not row_id:
+            _note_lost(exc)
+    if row_id:
+        _note_landed()
 
     # 🔴 ONE ENTRY POINT FOR RETENTION, DELIBERATELY. Every ledger writer in the SDK goes
     # through this function, so hanging the amortized prune here means a future writer --

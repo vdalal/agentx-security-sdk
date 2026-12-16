@@ -324,7 +324,7 @@ def _drive(run_proxy, stub_path, out, audit=False):
     # reader who just ran `uvx agentx-mcp --demo` does NOT have: uvx is ephemeral. Handing
     # them that config gives a server that fails to start, which is the same dead end this
     # pass set out to remove. (Caught in review of #287.)
-    print("       \"command\": \"uvx\",  \"args\": [\"agentx-mcp\", \"npx\", \"-y\", \"your-mcp-server\", \"...\"]", file=out)
+    print("       \"command\": \"uvx\",  \"args\": [\"agentx-mcp\", \"npx\", \"-y\", \"<your-mcp-server>\", \"...\"]", file=out)
     print("", file=out)
     if not audit:
         # "keep watching", not "keep blocking". Scope is unchanged -- one agentx-mcp process

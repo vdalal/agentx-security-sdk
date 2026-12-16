@@ -112,7 +112,10 @@ def _wrap_async(fn, skip=0):
         _close(result, opened)
         return result
     run._agentx_wrapped = True
-    return run
+    # One run, one session (framework_tools.scope_async): its tool calls are linked to each other
+    # and to no other run's.
+    from .framework_tools import scope_async
+    return scope_async(run)
 
 
 def _wrap_sync(fn, skip=0):
@@ -127,7 +130,8 @@ def _wrap_sync(fn, skip=0):
         _close(result, opened)
         return result
     run._agentx_wrapped = True
-    return run
+    from .framework_tools import scope_sync
+    return scope_sync(run)
 
 
 def patch_runner_module(mod):
@@ -151,6 +155,16 @@ def patch_runner_module(mod):
         wrapped = wrap(fn, 1 if isinstance(raw, classmethod) else 0)
         setattr(runner, name, classmethod(wrapped) if isinstance(raw, classmethod)
                 else staticmethod(wrapped) if isinstance(raw, staticmethod) else wrapped)
+    # `Runner.run_streamed` returns at once and runs in a task it starts: that task is given the
+    # run's own session, so its calls are one run's (no turn is opened: its reply arrives later).
+    raw = inspect.getattr_static(runner, "run_streamed", None)
+    if raw is not None:
+        fn = raw.__func__ if isinstance(raw, (classmethod, staticmethod)) else raw
+        if not getattr(fn, "__agentx_patched__", False):
+            from .framework_tools import scope_sync
+            scoped = scope_sync(fn)
+            setattr(runner, "run_streamed", classmethod(scoped) if isinstance(raw, classmethod)
+                    else staticmethod(scoped) if isinstance(raw, staticmethod) else scoped)
 
 
 _SAID = []

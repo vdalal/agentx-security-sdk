@@ -2793,7 +2793,7 @@ def _print_recovery_section(census, verbose=False):
     if o["unrecognised"]:
         print("  %d have an outcome this version does not recognize and are not counted in"
               % o["unrecognised"])
-        print("  the rate. Upgrade the SDK (pip install -U agentx-security).")
+        print("  the rate. Upgrade the SDK (pip install -U agentx-security-sdk).")
 
     runs = summary["runs"]
     if runs["readable"]:
@@ -3972,21 +3972,20 @@ def _print_coverage_limit():
             print(_ln)
         return
     # The sentence names what this reader's door records. An `agentx run` reader wrapped nothing:
-    # their MCP tool calls are recorded with no change, and a tool their agent defines in its own
-    # code (a LangChain @tool, an OpenAI function tool) is the one not seen.
+    # their MCP and framework tool calls are recorded with no change, and a tool outside those is
+    # the one not seen.
     if _agentx_run_only():
-        _print_wrapped("agentx run records your agent's MCP tool calls; a tool defined in your "
-                       "agent's own code (a LangChain @tool, an OpenAI function tool) is not "
+        _print_wrapped("agentx run records the tool calls your agent makes through MCP, LangChain, "
+                       "LangGraph, the OpenAI Agents SDK and CrewAI; a tool outside those is not "
                        "recorded, so this is not all your agent did.")
     elif _agentx_run_reader():
-        _print_wrapped("Only wrapped tools and the MCP calls agentx run records appear here, so "
-                       "this is not all your agent did.")
+        _print_wrapped("Only wrapped tools and the calls agentx run sees appear here, so this is "
+                       "not all your agent did.")
     else:
         print("  Only wrapped tools appear here, so this is not all your agent did.")
     # A caveat that stops at the blind spot leaves the reader nothing to do, so it says how.
     print("")
-    print("  To cover a tool defined in your code, wrap it:" if _agentx_run_reader()
-          else "  To cover another tool, wrap it:")
+    print("  To cover another tool, wrap it:")
     print("")
     # The one snippet the demo footer prints, through the one helper (two spellings of one
     # instruction two screens apart was a walk finding).
@@ -3995,7 +3994,7 @@ def _print_coverage_limit():
 
 
 def _agentx_run_reader():
-    """The record holds MCP calls `agentx run` (or `instrument()`) recorded."""
+    """The record holds calls `agentx run` (or `instrument()`) recorded: MCP or a framework's."""
     return bool(_SCREEN_DOORS and _SCREEN_DOORS.get("agentx_run"))
 
 
@@ -5001,6 +5000,10 @@ def _audit_json_payload(db_module, opts, inventory=None, log=None):
         # the JSON say `written_by_agentx` per row and `ours` in the totals -- two names for
         # one fact, which is the drift this payload has already been fixed for once.
         totals["written_by_agentx"] = totals.pop("ours", 0)
+        # Calls that ran while the key's gateway could not be reached or answered with an error,
+        # checked by the built-in checks only: the screen's "needs a look" line, as a number.
+        totals["gateway_unreachable"] = db_module.count_gateway_unreachable(
+            exclude_agents=db_module.OUR_AGENT_IDS)
         payload["totals"] = totals
         # What the wrapped MCP server ADVERTISED, against what was called. A fact
         # about the ledger, so both views carry it. ABSENT when no roster row exists (every
@@ -6450,7 +6453,11 @@ def _audit_screen_body(args, sections):
     # names exactly three db functions. This screen read the posture directly the whole time.
     # With this removed the claim is finally true of the audit screen too.
 
-    if not inventory["total_calls"]:
+    # A ledger whose every call of the reader's tripped a policy goes on to the full screen, which
+    # names those calls under NEEDS A LOOK, as `agentx-mcp --audit` does: "Nothing here yet" over
+    # a catch the run had just printed read as nothing having happened.
+    _caught_theirs = (inventory["flagged_total"] - (inventory.get("flagged_from_demo") or 0)) > 0
+    if not inventory["total_calls"] and not _caught_theirs:
         # Three different empties, and they need three different sentences. Guessing here is
         # how "nothing happened" gets printed over a ledger that simply was not written to.
         try:
@@ -6979,12 +6986,12 @@ def _audit_screen_body(args, sections):
             else:
                 # Names the folder: `agentx audit` run elsewhere than the agent showed only our
                 # demo and read as "my calls were not recorded".
-                # `agentx run` records MCP tool calls only, so it is offered for those: said of
-                # every agent, it sent one whose tools are its own code to a run that records
-                # nothing.
+                # `agentx run` is offered for the tools it sees: said of every agent, it sent one
+                # whose tools are plain functions to a run that records nothing.
                 print(_wrap("This is the record in %s. Wrap one of your tools, and its calls "
-                            "land here beside these. If your agent's tools come from MCP "
-                            "servers, agentx run records them with no code change."
+                            "land here beside these. If your agent's tools come from MCP, "
+                            "LangChain, LangGraph, the OpenAI Agents SDK or CrewAI, agentx run "
+                            "records them with no code change."
                             % _record_folder(), "  ", width=75))
     # After the count and whose calls those are, before the table, as on the TypeScript screen.
     # The confirmed line is Python only for now: the TypeScript SDK records no confirmed row yet.
@@ -7135,7 +7142,7 @@ def _audit_screen_body(args, sections):
     # opener's total. No command here: the screen already names `--calls` further down, once.
     # Every call of the reader's tripped a policy (ours left out): the table would be a header
     # over no row, so one sentence stands in and the table's lines go to a section never printed.
-    _no_table = bool(_ours_left_out and not inventory["total_calls"])
+    _no_table = not inventory["total_calls"]
     if _no_table:
         # No `--calls` pointer: NEEDS A LOOK names it for these calls (one pointer per screen).
         # Only when it is true: a call refused (no verdict), halted, or an unsized write also
@@ -7387,6 +7394,12 @@ def _audit_screen_body(args, sections):
         _print_size_split()
     if _size_buf.getvalue():
         print(_size_buf.getvalue(), end="")
+        print("")
+    # Calls that ran while the key's gateway could not be reached: the built-in checks screened
+    # them, the gateway's own rules did not (`agentx run --fail-on-catch` fails a job on them).
+    _unreached = db_module.count_gateway_unreachable(exclude_agents=db_module.OUR_AGENT_IDS)
+    if _unreached:
+        print("  " + db_module.gateway_unreachable_line(_unreached))
         print("")
     # 🔴 WHICH TOOLS RAN WITHOUT BEING DEFENDED. A per-tool `enforcement="audit"` argument
     # turns blocking off for that whole tool, permanently, in the developer's own source. It
@@ -14073,7 +14086,7 @@ def _render_block_card(block, note=None, inner=54):
 def _share_how(block):
     """(how it was wired in, whether no model decided) for a shared catch, true of THIS block.
 
-    The door from the row's agent: `agentx run` (agent `mcp_client`) needs no code change, the
+    The door from the row's agent: `agentx run` (db.AGENTX_RUN_AGENT_IDS) needs no code change, the
     Claude Code hook is one install, anything else is the decorator. "One decorator" was printed
     for every catch, so a catch made under `agentx run` asked its reader to post a false claim.
     "No LLM, no network" only without a key: then every block here is the local check; with a
@@ -14086,7 +14099,8 @@ def _share_how(block):
     # One phrase per door that wrote the row, each true of every way into that door (scoped
     # review: a Codex catch said Claude Code, an agentx-mcp catch said decorator, and
     # `instrument()` writes `mcp_client` too, so "agentx run" is not the only way in).
-    if agent == "mcp_client":
+    from .db import AGENTX_RUN_AGENT_IDS
+    if agent in AGENTX_RUN_AGENT_IDS:
         how = "No change to its tools"
     elif agent == "mcp_proxy":
         how = "One line in mcp.json"
@@ -15301,9 +15315,11 @@ def _print_cli_usage(advanced=False):
     print("  hook        Check Claude Code's shell commands and MCP calls ('hook install' adds it to")
     print("                this project's .claude/settings.local.json; '--enforce' blocks)")
     # For a Python agent that reaches its tools over MCP, the whole of wiring us in is its start command.
-    print("  run         Start your Python agent with its MCP tool calls checked and recorded, any")
+    print("  run         Start your Python agent with its tool calls through MCP, LangChain, LangGraph,")
     from .decorators import python_launcher
-    print("                framework, no code change ('run %s app.py')" % python_launcher())
+    print("                the OpenAI Agents SDK and CrewAI checked and recorded, no code change")
+    print("                ('run %s app.py'; '--fail-on-catch' fails a CI job on a catch)" % python_launcher())
+    print("  key         Get a free AgentX key in about a minute, saved for agentx run")
     print("  rule        Turn a correction you keep repeating into a team rule: Claude Code asks")
     print("                you first ('rule add \"run_suites.py\" --why \"...\"'; 'rule list', 'rule remove';")
     print("                'rule push' sends them to your gateway, 'rule pull' takes its changes)")
@@ -15414,7 +15430,7 @@ def _print_cli_usage(advanced=False):
     print("       @agentx_protect(agent_id=\"my_agent\")")
     print("       def your_tool(arg): ...")
     print("       out = your_tool(risky_input)")
-    print("       if is_block(out):")
+    print("       if is_block(out) and not out.held:   # held: a person did not approve it")
     print("           revised = your_llm(str(out))   # what was wrong and the safe path to take")
     print("           out = your_tool(revised, receipt_id=out.receipt_id)   # then retry")
     print("\n  Docs: https://agentx-core.com/docs   Gateway access: %s" % _gateway_url())
@@ -15433,6 +15449,10 @@ def main():
     if sys.argv[1:2] == ["run"]:
         from .run import main as _run_main
         sys.exit(_run_main(sys.argv[2:]))
+    # `agentx key`: agentx run's key step on purpose (key_step.py); its own terminal conversation.
+    if sys.argv[1:2] == ["key"]:
+        from .key_step import main as _key_main
+        sys.exit(_key_main(sys.argv[2:]))
     # One CLI invocation, one gateway probe. The memo on `_is_keyless_context` is
     # module-level, so it would otherwise persist across in-process calls (the tests drive
     # `execute_*` directly, many times, with different env). Clearing at the real entry

@@ -19,13 +19,17 @@ import sys
 USAGE = """agentx run <command> [its arguments]
 
 Starts the command with AgentX checking and recording the tool calls its Python code makes through
-the MCP client (any framework), with no change to the code. For example:
+MCP, LangChain, LangGraph, the OpenAI Agents SDK and CrewAI, with no change to the code. For example:
 
     agentx run python app.py
     agentx run python -m my_agent
 
 The command's Python must have agentx-security-sdk installed. The same in code:
-import agentx_sdk.auto as the app's first import."""
+import agentx_sdk.auto as the app's first import.
+
+With an AgentX key, your gateway checks each call against your team's rules too. The key comes from
+AGENTX_API_KEY, else from the project's .env (your app has to load it), else from ~/.agentx/credentials,
+where `agentx key` saves one; with none of them, agentx run offers to get you a free key."""
 
 _SKIPS = {"-I": "-I (isolated mode)", "-S": "-S (no site)", "-E": "-E (ignores PYTHONPATH)"}
 
@@ -35,8 +39,13 @@ def boot_dir():
 
 
 def child_env(env=None):
-    """The command's environment: `boot_dir()` first on PYTHONPATH, once, the rest as it was."""
+    """The command's environment: `boot_dir()` first on PYTHONPATH, once, and no blank AGENTX_API_KEY,
+    the rest as it was. A blank key is no key, but a dotenv loader leaves any name already set alone, so
+    passed on it would keep the app's own .env key out and the app would run with none, unsaid."""
+    from .envfile import resolve_api_key
     env = dict(os.environ if env is None else env)
+    if not resolve_api_key(environ=env):
+        env.pop("AGENTX_API_KEY", None)
     boot = boot_dir()
     same = os.path.normcase(os.path.abspath(boot))
     rest = [p for p in env.get("PYTHONPATH", "").split(os.pathsep)
@@ -90,6 +99,14 @@ def _batch_refusal(argv):
             "Python shim, the python.exe it runs)." % argv[0])
 
 
+def _interactive():
+    """A person is at a terminal to answer: both stdin and stderr are one."""
+    try:
+        return sys.stdin.isatty() and sys.stderr.isatty()
+    except Exception:
+        return False
+
+
 def _flush():
     """What this process wrote, out before exec replaces it, if it has anywhere to write."""
     for stream in (sys.stdout, sys.stderr):
@@ -138,11 +155,32 @@ def _skipping_flag(argv):
     return None
 
 
+def _project_venv():
+    """True when this agentx runs from a virtual environment that lives in the project being run
+    (the folder holding it is the current folder or one above it): its Python has the agent's
+    packages. A tool's own environment (pipx, `uv tool`) lives elsewhere, and its Python does not."""
+    if sys.prefix == sys.base_prefix:
+        return False
+    try:
+        home = os.path.normcase(os.path.abspath(os.path.dirname(sys.prefix)))
+        here = os.path.normcase(os.path.abspath(os.getcwd()))
+        return here == home or here.startswith(home.rstrip(os.sep) + os.sep)
+    except Exception:
+        return False
+
+
 def main(argv):
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    # CI mode's flags come before the command (run_ci.py); without one, nothing below changes.
+    from . import run_ci
+    ci, argv = run_ci.parse(argv)
     if argv[:1] == ["--"]:
         argv = argv[1:]
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE)
+        print("")
+        print(run_ci.USAGE)
         return 0 if argv else 2
     flag = _skipping_flag(argv)
     if flag:
@@ -152,9 +190,18 @@ def main(argv):
     found = _resolved(argv, env)
     if found is None:
         print("agentx run: no command named '%s' was found on PATH." % argv[0], file=sys.stderr)
-        # Windows with only the Python launcher: name the command that works here.
         from .decorators import python_launcher
-        if argv[0].lower() in ("python", "python3") and python_launcher() == "py":
+        if argv[0].lower() in ("python", "python3") and _project_venv():
+            # This agentx runs from a virtual environment that is not activated: its Python is
+            # the one with the agent's packages, and `py` would start another. Name that one.
+            activate = os.path.join(sys.prefix, "Scripts" if os.name == "nt" else "bin",
+                                    "activate")
+            print("This agentx is in a virtual environment that is not activated. Activate it "
+                  "(%s), or run:" % activate, file=sys.stderr)
+            print("  agentx run %s %s" % (subprocess.list2cmdline([sys.executable]),
+                                          subprocess.list2cmdline(argv[1:])), file=sys.stderr)
+        # Windows with only the Python launcher: name the command that works here.
+        elif argv[0].lower() in ("python", "python3") and python_launcher() == "py":
             # Quoted as Windows parses it, so "my agent.py" stays one argument when pasted.
             print("On Windows, try: agentx run py %s" % subprocess.list2cmdline(argv[1:]),
                   file=sys.stderr)
@@ -177,6 +224,13 @@ def main(argv):
     if refusal:
         print(refusal, file=sys.stderr)
         return 126
+    # No key in the environment: the saved one, else the offer of a free one (key_step.py). Here,
+    # once the command is known to start, so a mistyped command is not met with a key question.
+    from .key_step import key_for_run
+    env.update(key_for_run(os.environ, _interactive()))
+    if ci.on:
+        # Started as a child and waited for, so the run's catches can be counted when it ends.
+        return run_ci.run(argv, env, ci)
     if os.name != "nt":
         # The command takes this process's place, so a stop signal (kill, docker stop, a
         # supervisor's restart) reaches it and its exit code, or the signal, is its own.

@@ -216,7 +216,7 @@ def resolve_env(key, default=None, overlay=None):
     return default
 
 
-def resolve_api_key(overlay=None):
+def resolve_api_key(overlay=None, environ=None):
     """`AGENTX_API_KEY`, stripped, or None when it is unset or blank. Every SDK reader of the
     key asks this, so the posture and the Authorization header cannot disagree.
 
@@ -233,11 +233,17 @@ def resolve_api_key(overlay=None):
 
     A key set by `use_key()` comes first. It is the call's own key, so the header, the posture,
     whether arguments are sent and the held-call wait all follow it with no other edit.
+
+    `environ` asks about another environment instead: the one `agentx run` is about to start a command
+    with. That mapping is then read in place of this process's, and a `use_key()` block is not asked: it
+    does not reach a new process.
     """
-    call_key = _CALL_KEY.get()
-    if call_key:
-        return call_key
-    val = (os.environ.get("AGENTX_API_KEY") or "").strip()
+    if environ is None:
+        call_key = _CALL_KEY.get()
+        if call_key:
+            return call_key
+        environ = os.environ
+    val = (environ.get("AGENTX_API_KEY") or "").strip()
     if not val and overlay is not None:
         val = str(overlay.get("AGENTX_API_KEY") or "").strip()
     return val or None

@@ -2509,6 +2509,8 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
         session_stats["would_blocks_seen"] = session_stats.get("would_blocks_seen", 0) + 1
         session_stats["would_blocks"] = session_stats.get("would_blocks", 0) + 1
         _note_block_category(decision.get("category"), session_stats)
+        from . import db as _db
+        lost_before = _db.lost_here()
         if session_stats.get("_ledger"):
             try:
                 seq = session_stats.get("_ledger_seq", 0)
@@ -2551,9 +2553,10 @@ def _screen_message(msg, session_stats, streaks, max_turns, writer, log, harvest
             # row that ran (the founder's fresh-ledger walk of the Python door; one door
             # after the demo).
             # "Caught, watching": the site's words, as the decorator's session summary says them.
-            print("[agentx-mcp] Caught, watching: '%s' (rule: %s) would have been stopped; it ran and "
-                  "was recorded. See it: uvx agentx-mcp --audit --calls"
-                  % (tool_key, decision.get("policy_name")), file=log)
+            kept = ("it ran and was recorded. See it: uvx agentx-mcp --audit --calls"
+                    if _db.lost_here() == lost_before else "it ran but could not be recorded.")
+            print("[agentx-mcp] Caught, watching: '%s' (rule: %s) would have been stopped; %s"
+                  % (tool_key, decision.get("policy_name"), kept), file=log)
         except Exception:
             pass
         return "forward"
@@ -3047,11 +3050,15 @@ def _protection_report(session_stats, log):
         calls = int(session_stats.get("total_calls", 0) or 0)
         if calls <= 0:
             return
-        # The site's words, as the decorator's end-of-run summary says them.
-        print("[agentx-mcp] %d call(s) checked, %d caught and stopped, %d steered (your agent "
+        # The site's words, as the decorator's end-of-run summary says them. The calls caught
+        # while watching are named when there are any: a watching session that caught two read
+        # "0 caught and stopped" and nothing else, as if nothing had been caught.
+        watched = int(session_stats.get("would_blocks", 0) or 0)
+        print("[agentx-mcp] %d call(s) checked, %d caught and stopped, %s%d steered (your agent "
               "narrowed a stopped call and it was allowed)."
               % (calls,
                  int(session_stats.get("critical_blocks", 0) or 0),
+                 "%d caught while watching (they ran), " % watched if watched else "",
                  int(session_stats.get("self_corrections", 0) or 0)), file=log)
         # Continuity breakdown (advisory; tool-keyed, no trace — see _screen_message):
         # recovered = same-tool clean calls after a block (recovery episodes, SAME unit as
@@ -3605,8 +3612,9 @@ def main(argv=None):
         # ⚠️ THE ENV BRANCH KEEPS ITS ALARM. Someone who set the variable is running a server
         # they believe is defended in a posture that defends nothing, and that is worth being
         # loud about. AGENTX_POSTURE is the one variable read (AGENTX_ENFORCEMENT removed).
+        from .decorators import posture_word
         _set_name = ("AGENTX_POSTURE"
-                     if (os.environ.get("AGENTX_POSTURE") or "").strip().lower() == "audit"
+                     if posture_word(os.environ.get("AGENTX_POSTURE")) == "audit"
                      else None)
         print("[agentx-mcp] "
               "============================================================", file=sys.stderr)

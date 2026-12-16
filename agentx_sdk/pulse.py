@@ -527,8 +527,8 @@ def notice_lines(integration="decorator"):
     # value the pulse already carries, so this needs no new signal.
     _try_it = ("uvx agentx-mcp --demo" if integration == "mcp" else "agentx demo")
     return [
-        " AgentX shares ANONYMOUS usage by default — SDK version, OS, and",
-        " block COUNTS only. Never your code, queries, or data.",
+        " AgentX shares an ANONYMOUS usage signal by default, such as the",
+        " SDK version, OS and counts. Never your code, queries, or data.",
         " Opt out anytime:  AGENTX_TELEMETRY=off",
         f" New here? Try:  {_try_it}   ·   Questions/feedback: {DISCORD_URL}",
     ]

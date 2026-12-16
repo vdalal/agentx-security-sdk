@@ -783,6 +783,7 @@ def build(db_path=None):
     head, intact = _record_head(db_path)
     read_backs = db.get_read_backs(db_path) if readable else None
     coverage, coverage_since, coverage_undated = _coverage(db_path)
+    _unreached = db.count_gateway_unreachable(db_path, exclude_agents=db.OUR_AGENT_IDS) if readable else 0
     could_not_read = [name for name, value in (("coverage", coverage),
                                                ("stopped_or_held_calls", stopped),
                                                ("sites_recorded", sites),
@@ -823,6 +824,11 @@ def build(db_path=None):
         # means nothing stopped among these.
         "coverage": coverage,
         "coverage_note": notes["coverage"],
+        # Only when there were any: calls that ran while this install's key had a gateway that
+        # could not be reached, checked by the built-in checks only (the gateway's file has none).
+        **({"gateway_unreachable": {"calls": _unreached,
+                                    "note": db.gateway_unreachable_line(_unreached)}}
+           if _unreached else {}),
         # The model labels each agent's calls named (the coding-agent hooks, or
         # agentx_sdk.turn(model=...)), with the first and last call: a reviewer can see which model
         # the record covers and when it changed. [] when no call named one.

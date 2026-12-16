@@ -339,10 +339,10 @@ def _check(call_tool):
             return holder["result"]
         if isinstance(out, HeldNow):
             return _held(out, name)
-        if isinstance(out, AgentXBlock):
+        if isinstance(out, AgentXBlock) and not out.no_verdict:
             return _blocked(out, name)
         # Any other answer of the check's own, in words, as an error the model reads.
-        return _error_result(str(out), "blocked")
+        return _error_result(str(out), "blocked", getattr(out, "receipt_id", None), getattr(out, "policy", None))
 
     setattr(checked_call_tool, _PATCHED, True)
     return checked_call_tool

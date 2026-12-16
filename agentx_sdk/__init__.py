@@ -1,4 +1,6 @@
-__version__ = "0.6.3"
+__version__ = "0.6.4"
+# 0.6.4: `agentx run` sees the frameworks' own tools, offers a free key (`agentx key`), and fails a CI
+# job on a catch (`--fail-on-catch`); each checked call's outcome reaches the gateway; `watch` is audit.
 # 0.6.3: `task()` and `reply()` are removed (`turn()` replaces them); the session summary and the
 # line after a narrowed retry say caught, steered and recorded.
 # 0.6.2: the free check stops a read that returns a sensitive identifier and blanks the identifier
@@ -20,7 +22,7 @@ __version__ = "0.6.3"
 # The BUILD stamps the upload day into the package (build_stamp.py), so this in-tree
 # value is never hand-edited and does not move with __version__; it is only the
 # default a source checkout reads, and what the staleness tests read.
-__released__ = "2026-12-12"
+__released__ = "2026-12-16"
 
 # The rule "never ship SDK source under a version that is ALREADY published" still
 # stands; what is gone is the hand-maintained `__published__` constant that used to
