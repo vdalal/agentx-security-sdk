@@ -337,12 +337,37 @@ def _deliver(dest, lines, api_key=None, gateway_url=None):
 def agentx_command():
     """The agentx program by its full path, for a scheduled command: cron and Task Scheduler do not
     load the shell's PATH, so a bare `agentx` from a virtualenv or pipx install is not found there
-    and the scheduled run fails with nobody watching. Quoted when the path has a space."""
+    and the scheduled run fails with nobody watching. Quoted when the path has a space.
+
+    The agentx that is running comes first, then PATH's: a virtualenv's agentx run by its full path
+    otherwise printed the machine's other install, found first on PATH, so the scheduled command
+    would have run a different version, or none."""
     import shutil
-    found = shutil.which("agentx")
+    found = _running_agentx() or shutil.which("agentx")
     if not found:
         return "agentx"
     return _quoted(found)
+
+
+def _running_agentx():
+    """The agentx program this process was started as, by its full path, or None: the script named
+    in argv[0], else the agentx installed beside the running Python (`python -m`, a venv's Scripts
+    or bin folder). Never raises."""
+    import sys
+    try:
+        started = sys.argv[0] if sys.argv else ""
+        if os.path.basename(started).lower() in ("agentx", "agentx.exe", "agentx-script.py"):
+            for path in (started, started + ".exe"):
+                if os.path.isfile(path):
+                    return os.path.abspath(path)
+        folder = os.path.dirname(os.path.abspath(sys.executable or ""))
+        for name in ("agentx.exe", "agentx"):
+            path = os.path.join(folder, name)
+            if sys.executable and os.path.isfile(path):
+                return path
+    except Exception:
+        pass
+    return None
 
 
 def _quoted(path):

@@ -31,7 +31,10 @@ POLICY_ID = "flow_rule"
 POLICY_NAME = "Sensitive Data Leaving"
 
 MAX_VALUES_PER_RUN = 500
-MAX_RUNS = 64
+# Conversations on a busy server come back after others have run, so many are kept, with one bound on
+# all of them together (about 16 MB: a remembered email measured 326 bytes).
+MAX_RUNS = 1000
+MAX_VALUES_ALL_RUNS = 50000
 MAX_SCAN_CHARS = 256 * 1024
 MIN_TEXT_LEN = 6
 MIN_FLAGGED_LEN = 20

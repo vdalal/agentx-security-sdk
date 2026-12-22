@@ -66,6 +66,14 @@ class Call(object):
         self.unknown_args = {}
 
 
+def run_task(run, task_by_id):
+    """The task a run was working on, as its request should be shown beside a finding. A run read from
+    the SDK's file carries its own turn's request (`own_task`); the task under its id holds only that
+    conversation's latest words, since a conversation passes one id for every message."""
+    own = getattr(run, "own_task", None)
+    return own if own is not None and own.id == run.task_id else task_by_id.get(run.task_id)
+
+
 class Run(object):
     def __init__(self, id, task_id=None, time=None, calls=None, reply="", raw=None, untasked=False):
         self.id, self.task_id, self.time, self.reply, self.raw = id, task_id, time, reply or "", raw or {}
@@ -561,7 +569,7 @@ def match(tasks, runs, records, settings=None):
     claimed = set()
 
     def task_of(run):
-        return task_by_id.get(run.task_id)
+        return run_task(run, task_by_id)
 
     def near(c):
         found = [r for r in mine if r.entity_id == c.entity and r not in claimed and _in_window(c, r.utc, s.window)]

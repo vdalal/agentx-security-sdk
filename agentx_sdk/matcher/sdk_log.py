@@ -97,6 +97,10 @@ def read(file_path):
                 tasks[tid].by = by or tasks[tid].by
             g = group(e)
             g["started"] = True
+            # This turn's own request: a conversation passes one id for every message, so the
+            # task under that id holds only the latest words, and a finding about an earlier turn
+            # must be shown beside what that turn was asked.
+            g["own"] = core.Task(tid, core.parse_time(e.get("time"), utc), e.get("text") or "", e, by=by)
             g["time"] = core.parse_time(e.get("time"), utc)
             g["clock_assumed"] = core.clock_assumed(e.get("time"), False)
         elif kind == "call" and e.get("tool"):
@@ -161,6 +165,7 @@ def read(file_path):
                              untasked=not g["task"]))
         runs[-1].clock_assumed = g.get("clock_assumed", False)
         runs[-1].reasoning = g.get("reasoning") or ""
+        runs[-1].own_task = g.get("own")
     for tid in dropped_ids - kept_ids:
         tasks.pop(tid, None)
 

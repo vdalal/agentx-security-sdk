@@ -355,7 +355,12 @@ class use_key:
     def __enter__(self):
         # Imported here: decorators imports this module at its top.
         from .decorators import trace_id_var
-        undo = (_CALL_KEY.set(self._key), trace_id_var.set(""))
+        from .runs import _conversation_session, _conversation_var
+        key_token = _CALL_KEY.set(self._key)
+        # Inside turn(id=...): that conversation under this key, so it is still one session from one
+        # message to the next. Anywhere else: a fresh session for this key's calls.
+        conversation = _conversation_var.get()
+        undo = (key_token, trace_id_var.set(_conversation_session(conversation) if conversation is not None else ""))
         _USE_KEY_UNDO.set(_USE_KEY_UNDO.get() + (undo,))
         return self
 

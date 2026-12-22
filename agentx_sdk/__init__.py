@@ -1,4 +1,7 @@
-__version__ = "0.6.4"
+__version__ = "0.6.5"
+# 0.6.5: each conversation is checked on its own inside `turn()`; the commands you type wait for a slow
+# gateway; `new_session()` is the new name of `start_secure_session()`; `agentx rule` no longer sends the
+# key to an address from a `.env` one folder up.
 # 0.6.4: `agentx run` sees the frameworks' own tools, offers a free key (`agentx key`), and fails a CI
 # job on a catch (`--fail-on-catch`); each checked call's outcome reaches the gateway; `watch` is audit.
 # 0.6.3: `task()` and `reply()` are removed (`turn()` replaces them); the session summary and the
@@ -22,7 +25,7 @@ __version__ = "0.6.4"
 # The BUILD stamps the upload day into the package (build_stamp.py), so this in-tree
 # value is never hand-edited and does not move with __version__; it is only the
 # default a source checkout reads, and what the staleness tests read.
-__released__ = "2026-12-16"
+__released__ = "2026-12-21"
 
 # The rule "never ship SDK source under a version that is ALREADY published" still
 # stands; what is gone is the hand-maintained `__published__` constant that used to
@@ -71,6 +74,7 @@ __released__ = "2026-12-16"
 from .decorators import (
     agentx_protect,
     record_spend,
+    new_session,
     start_secure_session,
     reset_strike_state,
     is_block,
@@ -102,6 +106,7 @@ __all__ = [
     "use_key",
     "AgentXKeyError",
     "record_spend",
+    "new_session",
     "start_secure_session",
     "reset_strike_state",
     "is_block",

@@ -35,12 +35,14 @@ import dataclasses
 import datetime as _dt
 import decimal as _decimal
 import enum as _enum
+import hashlib
 import json
 import numbers
 import os
 import pathlib as _pathlib
 import threading
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -60,6 +62,9 @@ _task_var = ContextVar("agentx_task", default=None)
 # The model the running turn declared (`turn(model=...)`), or None. Written on each ledger row
 # (`db.log_intercept`), not in this file: a model name is not customer data.
 _model_var = ContextVar("agentx_model", default=None)
+# The conversation id the running turn was given (`turn(id=...)`), or None: `use_key()` opened inside
+# the turn finds that conversation under its own key, so the conversation is still one session.
+_conversation_var = ContextVar("agentx_conversation", default=None)
 # Calls made between tasks (values kept, no task running) are one run per gap. A gap belongs to the
 # session's trace, so calls the agent hands to worker threads or copied contexts (asyncio.to_thread,
 # a framework's executor) stay in it; with no trace, to this context. A gap ends when a turn starts
@@ -93,8 +98,9 @@ def _after_fork_in_child():
     """A forked child (gunicorn --preload, a multiprocessing or celery worker) inherits the writer
     with its thread gone and maybe a lock held by that thread: a write handed to it would wait
     forever. The child starts its own."""
-    global _writer, _lock, _gap_lock, _said_lock, _gaps
+    global _writer, _lock, _gap_lock, _said_lock, _gaps, _conversations_lock
     _lock = threading.Lock()
+    _conversations_lock = threading.Lock()
     _gap_lock = threading.Lock()
     _said_lock = threading.Lock()
     _writer = _ThreadPoolExecutor(max_workers=1, thread_name_prefix=_WRITER_PREFIX)
@@ -428,7 +434,7 @@ class Turn:
         self._before = None
 
     def __enter__(self):
-        self._before = (_task_var.get(), _model_var.get())
+        self._before = (_task_var.get(), _model_var.get(), _sessions_now(), _conversation_var.get())
         self.id, self._run = _begin(*self._given)
         return self
 
@@ -465,6 +471,9 @@ class Turn:
             if self._before is not None:
                 _task_var.set(self._before[0])
                 _model_var.set(self._before[1])
+                _conversation_var.set(self._before[3])
+                _end_gap()                      # of the turn's session, before the one it found is back
+                _put_sessions_back(self._before[2])
             _end_gap()
         except Exception:
             pass
@@ -498,8 +507,13 @@ def turn(text, *, id=None, by=None, model=None):
     records the answer. The turn ends when the block ends, on an error too (`Turn`).
 
     `by` is who asked: the person or system that gave the agent the request ("support inbox",
-    "dana@clinic.com"); `agentx match` shows it beside the request. `id` is your own id for it (a
-    ticket number); a new one is made when absent. `model` is the model the agent runs on for
+    "dana@clinic.com"); `agentx match` shows it beside the request.
+
+    `id` is the conversation's id. Turns with the same id are checked together, so data read in one
+    message is still remembered in the next. Do not pass a new id per message. With no id, each
+    turn is checked on its own.
+
+    `model` is the model the agent runs on for
     this turn ("claude-opus-5"), as your model client names it: recorded on each call's ledger
     row, so `agentx audit` can say which models each agent ran on and when that changed.
 
@@ -508,15 +522,74 @@ def turn(text, *, id=None, by=None, model=None):
     return Turn(text, id=id, by=by, model=model)
 
 
+# ---- which session a turn runs in ------------------------------------------------------------------
+# A session is what AgentX checks together: what a tool returned and a later call sends out, repeated
+# stops, a limit counted by session. It belongs to one conversation.
+
+# (hash of the use_key() key or "", the turn's id) -> session, the least recently used first. In memory
+# only: what a session remembers is in this process too. The id is never sent anywhere.
+_conversations = OrderedDict()
+_MAX_CONVERSATIONS = 1000
+_conversations_lock = threading.Lock()
+
+
+def forget_conversations():
+    """Test support: no conversation is remembered."""
+    with _conversations_lock:
+        _conversations.clear()
+
+
+def _conversation_session(task_id):
+    """The session of the conversation `task_id` names, a new one the first time it is seen. Under a
+    use_key() key the id is that key's own: ticket 7 of one customer is never ticket 7 of another."""
+    from .envfile import _CALL_KEY
+    key = _CALL_KEY.get()
+    name = (hashlib.sha256(key.encode("utf-8")).hexdigest() if key else "", task_id)
+    with _conversations_lock:
+        found = _conversations.pop(name, None) or str(uuid.uuid4())
+        _conversations[name] = found            # re-inserted: now the most recently used
+        while len(_conversations) > _MAX_CONVERSATIONS:
+            _conversations.popitem(last=False)
+    return found
+
+
+def _enter_session(task_id):
+    """Put the turn's session in force. `task_id` is the id the app gave, or None."""
+    from .decorators import _new_session, _set_session, adhoc_session_var, app_session_var, trace_id_var
+    current = trace_id_var.get()
+    if task_id is not None:
+        # The id is the conversation's, and wins even inside a session the app started: an app
+        # that passes a new id per message gets a session per message.
+        _set_session(_conversation_session(task_id))
+    elif current and current == app_session_var.get():
+        return                                  # no id: the app said where its session starts
+    elif not current or current == adhoc_session_var.get():
+        _new_session()                          # nothing to link it to: a turn of its own
+    # else: inside another turn or a framework run, the same piece of work
+
+
+def _sessions_now():
+    from .decorators import app_session_var, trace_id_var
+    return trace_id_var.get(), app_session_var.get()
+
+
+def _put_sessions_back(before):
+    from .decorators import app_session_var, trace_id_var
+    trace_id_var.set(before[0])
+    app_session_var.set(before[1])
+
+
 def _begin(text, id=None, by=None, model=None):
     """Start a turn in this context: (its id, its run id). The run file gets its request line."""
-    from .decorators import trace_id_var, start_secure_session
-    task_id = str(id) if id not in (None, "") else uuid.uuid4().hex[:12]
+    given = str(id) if id not in (None, "") else None
+    task_id = given or uuid.uuid4().hex[:12]
     run_id = uuid.uuid4().hex[:12]
     _task_var.set((task_id, run_id))
     _model_var.set(str(model)[:200] if model not in (None, "") else None)
-    if not trace_id_var.get():
-        start_secure_session()
+    _end_gap()                                  # calls made before the turn, in the session they had
+    if given is not None:
+        _conversation_var.set(given)            # with no id, a turn inside another keeps the outer one's
+    _enter_session(given)
     _end_gap()
     entry = {"kind": "task", "time": _now(), "task": task_id, "run": run_id,
              "trace": _trace(), "text": _text(text)}

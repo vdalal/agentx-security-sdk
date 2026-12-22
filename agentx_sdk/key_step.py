@@ -125,7 +125,7 @@ NO_APPROVER = "The site did not say who approved this link, so no key was made."
 
 def could_not_save_line(why):
     """A save that failed, after the key was made: the save question is asked again, so it is not lost (an
-    email can get one key a day)."""
+    email can get only three keys a day)."""
     return ("Could not save the key to ~/.agentx/credentials (%s). You still have it here: fix that, then "
             "answer yes to try again." % why)
 
@@ -346,7 +346,7 @@ def _key_step(env, home, from_run, ask, say, opener, sleep, clock):
             continue
         if state == "approved":
             # Who approved, before any key exists: anyone who saw the code could have. A no (or no
-            # answer) drops the pairing with nothing minted, so the owner's key for the day is untouched.
+            # answer) drops the pairing with nothing minted, so none of the owner's keys for the day is spent.
             by = polled.get("approved_by")
             by = by.strip() if isinstance(by, str) else ""
             mine = bool(by) and (ask(approved_by_question(by)) or "").strip().lower() in ("y", "yes")
@@ -491,7 +491,7 @@ SHELL_KEY_WINS = ("Your shell already sets AGENTX_API_KEY, so agentx run uses th
                   "not one from this command.")
 ENV_KEY_WINS = ("Your project's .env already sets AGENTX_API_KEY, so agentx run uses that key here, "
                 "not one from this command.")
-ENV_KEY_ANYWAY = "Get another key for this computer anyway? An email can get one key a day. [y/N] "
+ENV_KEY_ANYWAY = "Get another key for this computer anyway? An email can get three keys a day. [y/N] "
 
 
 def key_command(env, home=None, ask=terminal_ask, say=_say, **step):

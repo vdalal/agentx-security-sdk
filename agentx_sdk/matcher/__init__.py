@@ -104,7 +104,7 @@ def _match_calendar(tasks, runs, events, settings, mapping=None, unread_events=0
         unknown = [c for c in run.calls if c not in declared and c.tool not in reads]
         if declared:
             continue
-        task = next((t for t in (tasks or []) if t.id == run.task_id), None)
+        task = core.run_task(run, {t.id: t for t in (tasks or [])})
         if not unknown:
             result.items.append(core.Item(core.LIST_CLAIM_NO_RECORD, no_change + " Read its reply: if it says the "
                                           "work is done, no call of this run did it.", task, run))
@@ -116,7 +116,7 @@ def _match_calendar(tasks, runs, events, settings, mapping=None, unread_events=0
     task_by_id = {t.id: t for t in (tasks or [])}
     stats = {}
     found, skipped = _calendar.check_bookings(runs, events, settings.window,
-                                              lambda run: task_by_id.get(run.task_id), settings.read_tools,
+                                              lambda run: core.run_task(run, task_by_id), settings.read_tools,
                                               mapping.get("book_tools") or (), mapping.get("undo_tools") or (),
                                               stats=stats, unread=unread_events)
     result.counts["bookings_checked"] = stats.get("checked", 0)

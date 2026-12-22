@@ -1264,8 +1264,11 @@ with no --to it prints them, for an agent's system prompt.
                    call does not count. Only a gateway counts.
   --per WINDOW     The window: 30m, 1h, 24h or 7d (up to 7 days).
   --by NAME        Count each value of this argument apart (account),
-                   or agent or session. Left out: every call under
-                   your AgentX key together.
+                   or agent or session. session counts per session
+                   of the agent making the call; for an SDK agent,
+                   per conversation, so pass its id to turn(): with
+                   no id, each turn counts on its own. Left out: every
+                   call under your AgentX key together.
   --then ask       Past the limit, hold the call for a person instead
                    of stopping it.
   --said "QUOTE"   Optional: your words when you corrected the agent.
@@ -1279,7 +1282,7 @@ Examples:
   agentx rule add "run_suites.py" --why "the suites run once, at the end, with my go-ahead"
   agentx rule add --tool run_sql "DELETE FROM events" --why "events are kept for audits" --instead "run the archive job archive_old_events"
   agentx rule add --tool provision_instances --argument count --hold-at prod=25 --hold-at dev=500 --why "more than a handful of VMs needs a second look"
-  agentx rule add --tool send_invite --at-most 20 --per 1h --by account --why "LinkedIn limits how often one account acts"
+  agentx rule add --tool send_invite --at-most 20 --per 1h --by account --why "our pace for each account"
 """
 
 
@@ -1424,7 +1427,7 @@ def _describe(rule):
     # website's `describeRule` and the gateway's `_evidence_team_rule_calls` word it the same.
     if is_count_rule(rule):
         # The calls it names, then the limit: "a call to the tool 'send_invite' that contains
-        # "linkedin.com", once 20 such calls for the same account ran in the last hour".
+        # "example.com", once 20 such calls for the same account ran in the last hour".
         shown = shown_phrases(rule)
         words = (" that contains %s" % _joined(('"%s"' % m for m in shown), "and")
                  if shown else "")
@@ -1713,16 +1716,71 @@ def _shell_only(rule):
     return all(t in (SHELL,) + SHELL_TOOLS for t in rule["tools"])
 
 
-def _gateway_view(gateway_url, key):
+# How long the commands a person types wait for the gateway (`rule list`, `pull`, `push`, `export`,
+# `agentx holds`): (to connect, for its answer). Only the
+# answer can be slow: an address with nothing behind it still fails at once or within the first number.
+# Never the hook's wait (`_PULL_TIMEOUT`), which every coding-agent call would pay.
+_PATIENT_TIMEOUT = (5.0, 30.0)
+_STILL_WAITING_AFTER = 3.0
+# Whether this command has said it is waiting: a command that asks twice (a list, then an answer)
+# says it once. Set back at the start of each command (`main`, `cli.execute_holds`).
+_waiting_said = False
+
+
+def _start_command():
+    global _waiting_said
+    _waiting_said = False
+
+
+class _SaysItIsWaiting:
+    """Inside this block, one line on stderr once the wait is longer than a moment, once per command."""
+
+    def __enter__(self):
+        import threading
+        self._timer = threading.Timer(_STILL_WAITING_AFTER, self._line)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _line(self):
+        import sys
+        global _waiting_said
+        if _waiting_said:
+            return
+        _waiting_said = True
+        try:
+            print("   Still waiting for your gateway...", file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def __exit__(self, *exc):
+        self._timer.cancel()
+        return False
+
+
+def _get_rules(gateway_url, key, patient):
+    import requests
+
+    def ask(timeout):
+        return requests.get("%s/v1/rules" % gateway_url,
+                            headers={"Authorization": "Bearer %s" % key}, timeout=timeout)
+    if not patient:
+        return ask(3.0)
+    with _SaysItIsWaiting():
+        try:
+            return ask(_PATIENT_TIMEOUT)
+        except requests.exceptions.ReadTimeout:
+            return ask(_PATIENT_TIMEOUT)        # a read changes nothing there, so it can be asked again
+
+
+def _gateway_view(gateway_url, key, patient=False):
     """GET /v1/rules: the gateway's answer as a dict, "old" for a gateway with no such route, the
     status code of any other refusal, "unreadable" for a 200 whose body is not the answer, or
     None when it did not answer at all. The last two print different lines: "did not answer"
-    is false of a gateway that answered."""
-    import requests
+    is false of a gateway that answered. `patient`: for a command a person typed (list, pull, push,
+    export), waits for a slow one."""
     from .cli import _remote_json
     try:
-        res = requests.get("%s/v1/rules" % gateway_url,
-                           headers={"Authorization": "Bearer %s" % key}, timeout=3.0)
+        res = _get_rules(gateway_url, key, patient)
     except Exception:
         return None
     if res.status_code == 404:
@@ -1967,7 +2025,7 @@ def _push(gateway_url, api_key, admin_key, admin_refusal):
     # website, or pushed from another copy) that this file does not hold would be undone: then
     # nothing is sent, and `rule pull` takes the change into the file.
     base_key = api_key or admin_key
-    view = _gateway_view(gateway_url, key)
+    view = _gateway_view(gateway_url, key, patient=True)
     if view is None or view == "unreadable":
         _say("Nothing was sent: your gateway at %s %s when asked for its team rules first, and a "
              "push replaces them whole, so it is not known what this one would undo. Try again "
@@ -1988,9 +2046,12 @@ def _push(gateway_url, api_key, admin_key, admin_refusal):
                  % ("it" if len(there) == 1 else "them"))
             return 1
     try:
-        res = requests.put("%s/v1/rules" % gateway_url, json={"version": _FILE_VERSION,
-                                                               "rules": rules},
-                           headers={"Authorization": "Bearer %s" % key}, timeout=5.0)
+        # Sent once, however long the answer takes: one that was not answered may have arrived.
+        with _SaysItIsWaiting():
+            res = requests.put("%s/v1/rules" % gateway_url, json={"version": _FILE_VERSION,
+                                                                   "rules": rules},
+                               headers={"Authorization": "Bearer %s" % key},
+                               timeout=_PATIENT_TIMEOUT)
     except Exception as err:
         print(_unreached(err, gateway_url, "sent", "rules", "agentx rule list"))
         return 1
@@ -2174,7 +2235,7 @@ def _pull(gateway_url, api_key, admin_key, assume_yes):
         _say("Nothing changed: there is no AGENTX_API_KEY, so there is no gateway to take team "
              "rules from.")
         return 1
-    view = _gateway_view(gateway_url, key)
+    view = _gateway_view(gateway_url, key, patient=True)
     if not isinstance(view, dict):
         if view is None:
             why = "did not answer"
@@ -2448,7 +2509,7 @@ def _export(args, gateway_url, read_key, key_name="AGENTX_API_KEY"):
         return 1
     rules, source = local, str(team_rules_path())
     if read_key and gateway_url:
-        view = _gateway_view(gateway_url, read_key)
+        view = _gateway_view(gateway_url, read_key, patient=True)
         listed = gateway_list(view)
         if listed is None:
             note(_export_refusal(view, gateway_url, key_name))
@@ -2494,12 +2555,43 @@ def _export(args, gateway_url, read_key, key_name="AGENTX_API_KEY"):
     return 0
 
 
-def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=None):
+def _names_sdk_tool(tools):
+    """Whether a rule's tools include one an SDK agent may call. Shell commands and MCP calls are
+    checked by the Claude Code and Codex hook, which has no turn() and reads `.env` itself."""
+    return any(t not in (SHELL,) + SHELL_TOOLS and not t.startswith("mcp__") for t in tools)
+
+
+def _say_dotenv_key(rules):
+    """What `list` and `push` add when this command's key came from `.env` alone: `agentx rule`
+    reads that file and a running SDK agent does not, so a limit looked on while nothing was
+    counted (row 59). Said only when a switched-on rule names a tool an SDK agent may call: shell
+    commands and MCP calls are checked by the Claude Code and Codex hook, which reads `.env` too."""
+    if not any(r.get("active", True) and _names_sdk_tool(r["tools"]) for r in rules):
+        return
+    print()
+    _say("⚠️  This command read AGENTX_API_KEY from .env. Your running agent does not read it there. "
+         "Unless your app loads .env before AgentX runs (load_dotenv()), or the key is set where "
+         "the agent runs, its calls never reach your gateway, so no rule or limit there sees them.")
+
+
+def only_shows_help(args):
+    """Whether `agentx rule <args>` only prints the usage and calls nothing. The one test: the CLI asks
+    it before deciding whether a key may be sent."""
+    args = list(args or [])
+    return (not args or args[0] in ("-h", "--help", "help")
+            # `add -h` took -h for a phrase, and `add --help` exited 1.
+            or (len(args) == 2 and args[0] != "export" and args[1] in ("-h", "--help")))
+
+
+def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=None,
+         key_from_dotenv=False):
     """`agentx rule add | list | remove | push | pull | export`. Returns an exit code. The gateway
     address and keys are the CLI's (`agentx` resolves them); without a key, nothing here calls a
-    gateway."""
+    gateway. `key_from_dotenv`: the key came from `.env`, not the environment (`_say_dotenv_key`)."""
+    _start_command()
     args = list(args or [])
-    if not args or args[0] in ("-h", "--help", "help"):
+    if only_shows_help(args):
+        # Before anything is read.
         print(_USAGE)
         return 0 if args else 1
     assume_yes = "--yes" in args
@@ -2517,7 +2609,10 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             if args:
                 print(_USAGE)
                 return 1
-            return _push(gateway_url, api_key, admin_key, admin_refusal)
+            code = _push(gateway_url, api_key, admin_key, admin_refusal)
+            if code == 0 and key_from_dotenv:
+                _say_dotenv_key(read_team_rules())
+            return code
         if sub == "pull":
             if args:
                 print(_USAGE)
@@ -2529,7 +2624,7 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                 return 1
             rules = read_team_rules()
             # Asked once, for the counts every machine reported and the rules only it holds.
-            view = _gateway_view(gateway_url, read_key) if (read_key and gateway_url) else None
+            view = _gateway_view(gateway_url, read_key, patient=True) if (read_key and gateway_url) else None
             gw = gateway_list(view)
             listed = gw is not None
             # What this machine's hook checks, per id (`three_way`): the screen shows the same,
@@ -2581,6 +2676,8 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             if read_key and gateway_url:
                 print()
                 _gateway_line(gateway_url, read_key, rules, key_name, view=view)
+                if key_from_dotenv:
+                    _say_dotenv_key(rules + theirs)
             return 0
         if sub == "remove":
             if len(args) != 1:
@@ -2643,7 +2740,7 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                 continue
             if a == "--stop-where-cannot-ask":
                 stop = True
-            elif a.startswith("--"):
+            elif a.startswith("--") or a == "-h":
                 print(_USAGE)
                 return 1
             else:
@@ -2943,7 +3040,7 @@ def _add_count_rule(tools, phrases, count, why, said, assume_yes, gateway_url, r
         print("A rule that counts calls names the tools it counts, the functions or MCP tools a "
               "gateway sees, for example:")
         print("  agentx rule add --tool send_invite --at-most 20 --per 1h --by account "
-              "--why \"LinkedIn limits how often one account acts\"")
+              "--why \"our pace for each account\"")
         return 1
     try:
         at_most = int(count.get("at_most", ""))
@@ -2970,11 +3067,11 @@ def _add_count_rule(tools, phrases, count, why, said, assume_yes, gateway_url, r
         return 1
     if not why:
         print("A team rule needs a reason, for example:")
-        print("  --why \"LinkedIn limits how often one account acts\"")
+        print("  --why \"our pace for each account\"")
         return 1
     if not phrases and len(tools) != 1:
         print("With more than one --tool, name the words every counted call contains, for "
-              "example: agentx rule add \"linkedin.com\" --tool browser_click --tool send_invite "
+              "example: agentx rule add \"example.com\" --tool browser_click --tool send_invite "
               "--at-most 20 --per 1h --why \"...\"")
         return 1
     # The name the tool's calls start with, as for a rule with a number.
@@ -3001,6 +3098,11 @@ def _add_count_rule(tools, phrases, count, why, said, assume_yes, gateway_url, r
         lines.append("A call with no %s is counted with every other call that has none. The "
                      "gateway keeps a scrambled form of each %s it counts, for %s, never the "
                      "value." % (by, by, _window_length(per)))
+    elif by == "session" and _names_sdk_tool(tools):
+        lines.append("It counts per conversation. Pass the conversation's id to turn(), as in "
+                     "turn(text, id=conversation_id): with no id, each turn counts on its own.")
+    elif by == "session":
+        lines.append("It counts per session of the agent making the call.")
     lines += _only_in_lines(only_in, tools)
     lines += ["Why: %s" % why,
               "The hosted gateway checks it once you send it with agentx rule push. Only a "

@@ -11181,6 +11181,8 @@ def execute_allowlist(args, gateway_url, api_key, admin_key=None, admin_refusal=
     pushed with the agent's key, which the agent's own process holds. Without one it sends
     AGENTX_API_KEY, which a single-key gateway with no admin key still accepts."""
     from . import rules as rules_mod
+    from . import team_rules
+    team_rules._start_command()          # says it is waiting once per command, as rule and holds do
     sub = (args[0].lower() if args else "status")
     if sub not in ("status", "push"):
         print("\n⚠️  Usage:")
@@ -11224,8 +11226,11 @@ def execute_allowlist(args, gateway_url, api_key, admin_key=None, admin_refusal=
         body = rules_mod.allowlist_push_document(agents)
         push_headers = {"Authorization": f"Bearer {admin_key or api_key}"}
         try:
-            res = requests.put(f"{gateway_url}/v1/allowlist", json=body, headers=push_headers,
-                               timeout=5.0)
+            # Waits for a slow (waking) gateway as `rule push` does, and is sent once: one that was
+            # not answered may have arrived.
+            with team_rules._SaysItIsWaiting():
+                res = requests.put(f"{gateway_url}/v1/allowlist", json=body, headers=push_headers,
+                                   timeout=team_rules._PATIENT_TIMEOUT)
         except Exception as err:
             print("\n❌ " + _unreached(err, gateway_url, "sent", "list", "agentx allowlist"))
             print("=" * 75)
@@ -11269,8 +11274,19 @@ def execute_allowlist(args, gateway_url, api_key, admin_key=None, admin_refusal=
     # status. Three failures, three lines, as `agentx rule list` says them: no answer, an answer
     # that is a refusal or fault (its code), and a 200 whose body is not the answer. "could not be
     # read" for all three read a gateway that is not running as a fault in the gateway.
+    # Waits for a slow (waking) gateway as `rule list` does; a read changes nothing there, so a
+    # timed-out one is asked once more. The real exception class: tests replace `requests` here.
+    from requests.exceptions import ReadTimeout
+
+    def ask():
+        return requests.get(f"{gateway_url}/v1/allowlist", headers=headers,
+                            timeout=team_rules._PATIENT_TIMEOUT)
     try:
-        res = requests.get(f"{gateway_url}/v1/allowlist", headers=headers, timeout=3.0)
+        with team_rules._SaysItIsWaiting():
+            try:
+                res = ask()
+            except ReadTimeout:
+                res = ask()
     except Exception:
         res = None
     view = None
@@ -11307,6 +11323,20 @@ def execute_allowlist(args, gateway_url, api_key, admin_key=None, admin_refusal=
 _HOLD_VERDICTS = {"approve": "APPROVED", "deny": "DENIED", "dismiss": "DISMISSED"}
 
 
+def _patiently(send, ask_again=False):
+    """`send(timeout)` with the wait of the rule commands (`team_rules._PATIENT_TIMEOUT`), saying on
+    stderr when it is long. `ask_again`: a read with no answer is asked once more; never a send,
+    which may have arrived."""
+    from . import team_rules
+    with team_rules._SaysItIsWaiting():
+        try:
+            return send(team_rules._PATIENT_TIMEOUT)
+        except requests.exceptions.ReadTimeout:
+            if not ask_again:
+                raise
+            return send(team_rules._PATIENT_TIMEOUT)
+
+
 def execute_holds(args, gateway_url, api_key, admin_key=None, admin_refusal=None):
     """`agentx holds [approve|deny|dismiss <receipt>]`: the calls your gateway is holding for a
     person, and your answer to one.
@@ -11316,6 +11346,8 @@ def execute_holds(args, gateway_url, api_key, admin_key=None, admin_refusal=None
     A single-key gateway with no admin key still accepts AGENTX_API_KEY, as before."""
     import urllib.parse
     from .decorators import _sanitize_detail
+    from . import team_rules
+    team_rules._start_command()
     sub = (args[0].lower() if args else "list")
     if sub not in ("list",) + tuple(_HOLD_VERDICTS) or (sub in _HOLD_VERDICTS and len(args) < 2):
         print("\n⚠️  Usage:")
@@ -11358,8 +11390,8 @@ def execute_holds(args, gateway_url, api_key, admin_key=None, admin_refusal=None
         seen = None     # the status the list showed: None = not seen (list failed, or > 200 rows)
         if sub != "dismiss":
             try:
-                lst = requests.get(f"{gateway_url}/v1/incidents",
-                                   headers={"Authorization": f"Bearer {key}"}, timeout=5.0)
+                lst = _patiently(lambda t: requests.get(f"{gateway_url}/v1/incidents",
+                                                        headers={"Authorization": f"Bearer {key}"}, timeout=t))
                 rows = _remote_json(lst).get("incidents") or [] if lst.status_code == 200 else None
             except Exception:
                 rows = None
@@ -11384,10 +11416,10 @@ def execute_holds(args, gateway_url, api_key, admin_key=None, admin_refusal=None
                     sys.exit(1)
                 seen = row.get("status") if row is not None else None
         try:
-            res = requests.post(f"{gateway_url}/v1/incidents/{urllib.parse.quote(receipt, safe='')}/resolve",
-                                json={"status": _HOLD_VERDICTS[sub]},
-                                headers={"Authorization": f"Bearer {admin_key or api_key}"},
-                                timeout=5.0)
+            res = _patiently(lambda t: requests.post(
+                f"{gateway_url}/v1/incidents/{urllib.parse.quote(receipt, safe='')}/resolve",
+                json={"status": _HOLD_VERDICTS[sub]},
+                headers={"Authorization": f"Bearer {admin_key or api_key}"}, timeout=t))
         except Exception as err:
             print("\n❌ " + _unreached(err, gateway_url, "answered", "answer", "agentx holds"))
             print("=" * 75)
@@ -11422,8 +11454,9 @@ def execute_holds(args, gateway_url, api_key, admin_key=None, admin_refusal=None
         return
 
     try:
-        res = requests.get(f"{gateway_url}/v1/incidents",
-                           headers={"Authorization": f"Bearer {key}"}, timeout=5.0)
+        res = _patiently(lambda t: requests.get(f"{gateway_url}/v1/incidents",
+                                                headers={"Authorization": f"Bearer {key}"}, timeout=t),
+                         ask_again=True)
     except Exception as err:
         print(f"\n❌ Could not reach your gateway at {gateway_url}: {err}")
         print("=" * 75)
@@ -11501,7 +11534,10 @@ def _hold_safe_alternatives(rows, gateway_url, api_key):
         return {}
     try:
         from . import team_rules
-        rules = team_rules._gateway_rules(gateway_url, api_key) if api_key else None
+        # The patient read, as `rule list` uses: the agents' quick cached one gave up after 3 s, so
+        # on a gateway still waking up the listing lost every safe alternative, silently.
+        rules = (team_rules.gateway_list(team_rules._gateway_view(gateway_url, api_key, patient=True))
+                 if api_key else None)
         if rules is None:
             rules = team_rules.read_team_rules()
         return {r["id"]: r["safe_alternative"].strip() for r in rules
@@ -14459,7 +14495,7 @@ def execute_demo(closing=True):
 
     ``closing=False`` suppresses the trailing footer so the combined run ends once instead
     of twice. Everything above the footer is unchanged."""
-    from . import agentx_protect, start_secure_session, is_block
+    from . import agentx_protect, new_session, is_block
     from .decorators import set_atexit_summary_quiet
     # 🔴 THE CONSTANT, NOT THE STRING. This decorator's agent_id is what keeps `agentx demo`
     # out of `own_agent_block` (P-107): db.is_our_agent is an EXACT-match closed set, so a
@@ -14499,7 +14535,7 @@ def execute_demo(closing=True):
     print("DEMO (BLOCKING): the destructive call is stopped, and the job finishes")
     print("=" * 75)
 
-    start_secure_session()
+    new_session()
 
     # 🔴 PINNED TO ENFORCE, NEVER THE AMBIENT POSTURE. This is a scripted demonstration whose
     # entire contract is the sentence printed two lines above: the destructive call IS
@@ -15060,7 +15096,7 @@ def execute_audit_demo(closing=True):
     demonstration whose contract is stated on screen cannot let the reader's shell decide
     whether it holds. It also means this command leaves their environment untouched.
     """
-    from . import agentx_protect, start_secure_session, is_block
+    from . import agentx_protect, new_session, is_block
     from .db import DEMO_AGENT_ID
     from .decorators import set_atexit_summary_quiet, set_audit_banner_quiet
 
@@ -15081,7 +15117,7 @@ def execute_audit_demo(closing=True):
     print("DEMO (WATCHING): nothing is blocked, and everything is recorded")
     print("=" * 75)
 
-    start_secure_session()
+    new_session()
 
     # The file form of this same scenario, for anyone who wants to read it rather than run
     # it, is examples/12_audit_what_your_agent_did.py.
@@ -15437,6 +15473,29 @@ def _print_cli_usage(advanced=False):
     print("=" * 75)
 
 
+def _only_parent_names_gateway(tree, here):
+    """Whether AGENTX_GATEWAY_URL is named (not blank) only by a parent folder's .env: not by the shell,
+    not by ./.env. `tree` is load_env_file()'s dict (./.env, else ../.env), `here` ./.env alone."""
+    def named(d):
+        return bool(str((d or {}).get("AGENTX_GATEWAY_URL") or "").strip())
+    return (not (os.environ.get("AGENTX_GATEWAY_URL") or "").strip() and not named(here)
+            and named(tree))
+
+
+def _say_rule_parent_gateway_skipped():
+    """Why `agentx rule` stopped: a parent folder's .env names the gateway. Names the folder, never the
+    value: a gateway address can carry credentials (client.py's notice, same reason). stderr, so
+    `rule export --to -` stays clean."""
+    from . import envfile
+    skipped = envfile.parent_env_dir()
+    where = "the .env in %s" % skipped if skipped else "a .env one folder up"
+    print(_wrap("agentx rule did not run: your gateway address comes from %s, and agentx rule does not send "
+                "your key to an address from a .env in another folder. To use that gateway, set it in your "
+                "shell (PowerShell: $env:AGENTX_GATEWAY_URL=\"<address>\"; bash: export "
+                "AGENTX_GATEWAY_URL=<address>), or copy that whole .env into this folder: with a .env here, the "
+                "one above is not read at all." % where, "⚠️  "), file=sys.stderr)
+
+
 def main():
     # 🔴 `agentx hook` RUNS BEFORE EVERYTHING ELSE HERE. Claude Code reads the hook's stdout as
     # its answer, so the banner, the staleness notice and the ledger migration below would
@@ -15726,9 +15785,19 @@ def main():
         execute_holds(args[1:], gateway_url, resolve_api_key(env) or "",
                       *resolve_admin_key(env))
     elif command == "rule":
-        from .team_rules import main as _rule_main
-        sys.exit(_rule_main(args[1:], gateway_url, resolve_api_key(env) or "",
-                            *resolve_admin_key(env)))
+        from .team_rules import main as _rule_main, only_shows_help as _rule_help_only
+        _rule_key = resolve_api_key(env)
+        # The address the key is sent to: this shell or ./.env only, as the SDK reads a destination,
+        # never a parent folder's .env. The key is found as before.
+        _here = load_env_file(include_parent=False)
+        _rule_gateway = resolve_env("AGENTX_GATEWAY_URL", DEFAULT_GATEWAY_URL, overlay=_here)
+        # Only a parent folder's .env names the address: the key goes neither there nor to the
+        # default address (often another program on this machine). Stop and say how to choose.
+        if _rule_key and not _rule_help_only(args[1:]) and _only_parent_names_gateway(env, _here):
+            _say_rule_parent_gateway_skipped()
+            sys.exit(1)
+        sys.exit(_rule_main(args[1:], _rule_gateway, _rule_key or "", *resolve_admin_key(env),
+                            key_from_dotenv=bool(_rule_key) and not resolve_api_key()))
     elif command == "env":
         from .environments import main as _env_main
         sys.exit(_env_main(args[1:]))

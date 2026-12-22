@@ -14,10 +14,7 @@
 # Recover tier). Request access at https://agentx-core.com.
 # =====================================================================
 
-from agentx_sdk import agentx_protect, start_secure_session, is_block
-
-# Optional: names this run in the local flight-recorder + prints a summary.
-start_secure_session()
+from agentx_sdk import agentx_protect, is_block
 
 
 # Wrap ANY existing tool function with one decorator. AgentX reads the

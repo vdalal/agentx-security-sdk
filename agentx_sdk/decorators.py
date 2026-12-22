@@ -1817,11 +1817,45 @@ def _door(key):
     except Exception:
         return None
 
-def start_secure_session():
-    """Call this at the top of your agent script to group logs into a single session."""
-    session_id = str(uuid.uuid4())
-    trace_id_var.set(session_id)
+def new_session():
+    """Start a new session: the calls AgentX checks together. Returns the session's id.
+
+    Most apps need neither this nor anything else: `turn()` with the conversation's id starts and
+    keeps each conversation's session, even after this was called. This is for code with no turns.
+    Call it once per run, never once for a whole server: every call after it outside a turn would
+    be one session, so data read for one customer could stop another customer's call."""
+    session_id = _new_session()
+    app_session_var.set(session_id)
     return session_id
+
+
+def start_secure_session():
+    """The old name of `new_session()`, which it calls. Keeps working; says so once per process."""
+    from .runs import _first_time, _say
+    if _first_time("start_secure_session"):
+        _say("[AgentX SDK] start_secure_session() is now new_session(); the old name keeps working. "
+             "Most apps need neither: turn() with the conversation's id starts each conversation's session.")
+    return new_session()
+
+
+# The session the app started itself (`new_session`), so a turn can tell it from one the SDK
+# started. In force only while `trace_id_var` still holds it.
+app_session_var: ContextVar = ContextVar("agentx_app_session", default="")
+# The last session any call or turn here used, for the closing summary: a turn puts back the session
+# it found, so at exit there is often none in force.
+_last_session = ""
+
+
+def _set_session(session_id):
+    global _last_session
+    trace_id_var.set(session_id)
+    _last_session = session_id or _last_session
+    return session_id
+
+
+def _new_session():
+    """A session the SDK starts."""
+    return _set_session(str(uuid.uuid4()))
 
 
 # Under `agentx run` or `agentx_sdk.instrument()`, each framework run is a session of its own, set at
@@ -1843,7 +1877,7 @@ def _session_for_call():
     current = trace_id_var.get()
     if current:
         return current
-    session = start_secure_session()
+    session = _new_session()
     adhoc_session_var.set(session)
     return session
 
@@ -2307,8 +2341,26 @@ _session_stats = {
     # the running total off the payload; we feed it from one of two sources:
     "auto_tokens_estimate": 0,         # coarse ~4-chars/token proxy over inspected payloads — zero-config, catches runaway-loop VOLUME
     "reported_tokens": 0,              # REAL LLM usage fed via record_spend(); authoritative — replaces the estimate when present
-    "reported_cost_usd": 0.0           # REAL $ via record_spend(); drives the dollar ceiling (no built-in $ estimate — that needs a model rate)
+    "reported_cost_usd": 0.0,          # REAL $ via record_spend(); drives the dollar ceiling (no built-in $ estimate — that needs a model rate)
+    # The tokens the gateway's budget ceiling reads are PER SESSION (since 0.6.5). The two counts above are
+    # the process's, for the summary; the gateway is sent this session's own. One count for the process would
+    # hold every customer on a server once the sum of all of them passed the ceiling. Session id ->
+    # {"reported", "estimate"}, the most recently used last, at most _SESSION_TOKENS_KEPT (a dropped one starts
+    # again at 0, as a dropped conversation does). The dollar total stays the process's.
+    "session_tokens": {},
 }
+
+_SESSION_TOKENS_KEPT = 1000
+
+
+def _session_tokens_of(session):
+    """This session's token counts, made the first time. Call with `_stats_lock` held."""
+    counts = _session_stats["session_tokens"]
+    mine = counts.pop(session, None) or {"reported": 0, "estimate": 0}
+    counts[session] = mine                      # re-inserted: now the most recently used
+    while len(counts) > _SESSION_TOKENS_KEPT:
+        del counts[next(iter(counts))]
+    return mine
 
 # 🔴 ONE OWNER FOR "WHAT A CLEAN SESSION LOOKS LIKE".
 # `_session_stats` is a module GLOBAL shared by the whole suite, and every test file that
@@ -2496,7 +2548,7 @@ def _strike_count(func_name, trace_id=None):
 def _seed_strikes(func_name, n):
     """Test support: set `func_name`'s strikes in this context's run to `n`, starting a run when
     there is none, so the next protected call here sees them."""
-    key = _adopt_strike_trace(func_name, trace_id_var.get() or start_secure_session())
+    key = _adopt_strike_trace(func_name, trace_id_var.get() or new_session())
     with _stats_lock:
         _session_stats["consecutive_strikes"][key] = n
 
@@ -2513,29 +2565,44 @@ def _reset_strike(func_name):
 
 def _table_copies_for(trace_id):
     """This run's {copy table: sources} map (see _remember_table_copy), created on first use
-    under the lock. Keyed by trace so a new run starts with no copies; the oldest runs are
-    dropped past a small cap. The dict is handed out by reference and mutated in place."""
+    under the lock. Keyed by trace so a new run starts with no copies; past as many runs as the
+    flow store keeps, the one unused for longest is dropped, so a conversation's copies last as
+    long as what it read. The dict is handed out by reference and mutated in place."""
     with _stats_lock:
         runs = _session_stats["table_copies"]
-        copies = runs.get(trace_id)
+        copies = runs.pop(trace_id, None)
         if copies is None:
-            copies = runs[trace_id] = {}
-            while len(runs) > _TABLE_COPIES_MAX:
-                del runs[next(iter(runs))]
+            copies = {}
+        runs[trace_id] = copies                 # re-inserted: now the most recently used
+        while len(runs) > _flow.MAX_RUNS:
+            del runs[next(iter(runs))]
         return copies
 
 
 def _flow_values_for(trace_id):
     """This run's store of sensitive returned values (agentx_sdk.flow), created on first use under
-    the lock, the oldest runs dropped past the cap. Handed out by reference."""
+    the lock, the runs unused for longest dropped past the cap. Handed out by reference."""
     with _stats_lock:
         runs = _session_stats["flow_values"]
-        values = runs.get(trace_id)
+        values = runs.pop(trace_id, None)
         if values is None:
-            values = runs[trace_id] = _flow.new_run_store()
-            while len(runs) > _flow.MAX_RUNS:
-                del runs[next(iter(runs))]
+            values = _flow.new_run_store()
+        runs[trace_id] = values                 # re-inserted: now the most recently used
+        while len(runs) > _flow.MAX_RUNS:
+            del runs[next(iter(runs))]
         return values
+
+
+def _trim_flow_values(keep):
+    """Hold every run's remembered values together under _flow.MAX_VALUES_ALL_RUNS, dropping whole
+    runs unused for longest, never `keep`. The caller holds _stats_lock."""
+    runs = _session_stats["flow_values"]
+    total = sum(len(v) for v in runs.values())
+    for trace_id in list(runs):
+        if total <= _flow.MAX_VALUES_ALL_RUNS:
+            return
+        if trace_id != keep:
+            total -= len(runs.pop(trace_id))
 
 
 def _flow_rule_match(trace_id, tool_name, arguments, sends_out):
@@ -2543,7 +2610,10 @@ def _flow_rule_match(trace_id, tool_name, arguments, sends_out):
     if not trace_id or arguments is None:
         return None
     with _stats_lock:
-        values = _session_stats["flow_values"].get(trace_id)
+        runs = _session_stats["flow_values"]
+        values = runs.pop(trace_id, None)
+        if values is not None:
+            runs[trace_id] = values             # checked against: in use, so not the next dropped
         snapshot = list((values or {}).items())
     if not snapshot:
         return None
@@ -2584,6 +2654,7 @@ def _remember_flow_values(tool_name, result, returns_sensitive):
             store = _flow_values_for(trace_id)
             with _stats_lock:
                 _flow.remember(store, tool_name, pairs)
+                _trim_flow_values(trace_id)
     except Exception as err:   # noqa: BLE001 -- the tool already ran; its result must reach the caller
         _record_shield_failopen(tool_name, err)
 
@@ -2846,6 +2917,13 @@ def record_spend(tokens: int = 0, cost_usd: float = 0.0):
     with _stats_lock:
         if tokens:
             _session_stats["reported_tokens"] += int(tokens)
+            # And to the session in force, which is what the gateway's ceiling reads (0.6.5): call it
+            # inside the turn whose model call it was. With none in force, no session's count gets it: it
+            # cannot be told whose it was, and a session started or held here for it would be copied into
+            # every task a server later starts. Counted in the process total above only.
+            current = trace_id_var.get()
+            if current:
+                _session_tokens_of(current)["reported"] += int(tokens)
         if cost_usd:
             _session_stats["reported_cost_usd"] += float(cost_usd)
 
@@ -3411,7 +3489,7 @@ def _print_agentx_summary():
     _NO_RECORD = "ledger not read"
 
     print("\n" + "═"*60)
-    print(f" 🛡️  AgentX Session Summary (Trace: {trace_id_var.get() or 'N/A'})")
+    print(f" 🛡️  AgentX Session Summary (Trace: {trace_id_var.get() or _last_session or 'N/A'})")
     print("═"*60)
     print(f" ⏱️  Uptime:                {duration} seconds")
     # 🔴 THE LABEL NAMED A DIFFERENT QUANTITY FROM THE NUMBER UNDER IT. `total_calls` is
@@ -10726,7 +10804,9 @@ def _audit_release(outcome, trace_id, agent_id, tool_name, arguments=None, descr
             trace_id, agent_id, tool_name, "local-dlp", "Local DLP (PII scrub)",
             "PII_EXFILTRATION",
             narration=(
-                f"Would have scrubbed {outcome.scrub_targets or 'the sensitive identifier columns'} "
+                # "any of": decided from what the call asks for, before the tool ran, so the line
+                # cannot say the result held it (it once claimed EMAIL over a result with none).
+                f"Would have scrubbed any of {outcome.scrub_targets or 'the sensitive identifier columns'} "
                 f"from '{tool_name}' output:",
                 f"{_audit_scope_phrase()}, so the result was returned unchanged and "
                 "recorded"),
@@ -11935,12 +12015,14 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
             # REFUSE rather than lowball is an open founder call in P-37, and refusing
             # must not simply go quiet — an unmetered session has to be visibly
             # unmetered, or we trade a wrong number for silence, which is worse.
-            _incr("auto_tokens_estimate", max(
-                1, (len(str(query)) + len(str(chain_of_thought))) // 4
-            ))
-            session_tokens_total = (
-                _session_stats["reported_tokens"] or _session_stats["auto_tokens_estimate"]
-            )
+            _estimate = max(1, (len(str(query)) + len(str(chain_of_thought))) // 4)
+            _incr("auto_tokens_estimate", _estimate)
+            # This session's total, not the process's (0.6.5): a server's customers no longer add up
+            # to one ceiling.
+            with _stats_lock:
+                _mine = _session_tokens_of(current_trace_id or "")
+                _mine["estimate"] += _estimate
+                session_tokens_total = _mine["reported"] or _mine["estimate"]
             session_cost_total = _session_stats["reported_cost_usd"]
 
             # Shared multi-agent budget pool: the decorator arg wins, else

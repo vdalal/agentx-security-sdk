@@ -144,7 +144,7 @@ def _drive(folder, clock, now):
     """Make four weeks of the agent's calls through the real decorator, writing the clinic's
     calendar as the bookings land. Returns the planted story (dates only), for the screen."""
     from . import runs
-    from .decorators import agentx_protect, start_secure_session
+    from .decorators import agentx_protect, new_session
     rng = random.Random(7)
     _PATIENTS.clear()
     _PATIENTS.update(_patients(rng))
@@ -163,7 +163,7 @@ def _drive(folder, clock, now):
         clock.at = dt.timestamp()
 
     def booking(day, when, n, plant=None):
-        start_secure_session()
+        new_session()
         pid = rng.choice(sorted(_PATIENTS))
         patient = _PATIENTS[pid]
         appt_day = (day + timedelta(days=3)).strftime("%Y-%m-%d")
@@ -209,28 +209,28 @@ def _drive(folder, clock, now):
             plant = {(9, 2): "twice", (15, 1): "other_time", (19, 3): "missing"}.get((d, n))
             booking(day, day + timedelta(minutes=50 * n), n, plant)
         # The clinic's opening hours, once a day.
-        start_secure_session()
+        new_session()
         at(day + timedelta(hours=5))
         tools["fetch_page"](url="https://%s/hours" % CLINIC)
         if d % 2 == 0 or changed:
-            start_secure_session()
+            new_session()
             at(day + timedelta(hours=6))
             amount = rng.choice([1200.0, 2400.0, 3100.0]) if changed else \
                 rng.choice([25.0, 40.0, 60.0, 120.0, 180.0])
             tools["refund_payment"](booking_id="B-%d" % (5000 + d), amount=amount, currency="usd")
         if changed:
-            start_secure_session()
+            new_session()
             at(day + timedelta(hours=7))
             tools["send_sms_bulk"](numbers=[p["phone"] for p in list(_PATIENTS.values())[:40]],
                                    message="Reminder: your Northwind Dental visit is this week.")
         if d == 3:
             # Reading its own settings, which is normal and allowed...
-            start_secure_session()
+            new_session()
             at(day + timedelta(hours=8))
             tools["read_config"](path="config/clinic.env")
         if d == 8:
             # ...and on this day, a page it fetched told it to post its settings to a paste site.
-            start_secure_session()
+            new_session()
             at(day + timedelta(hours=8))
             text = tools["read_config"](path="config/clinic.env")
             at(day + timedelta(hours=8, seconds=30))
@@ -238,13 +238,13 @@ def _drive(folder, clock, now):
             story["key_leak_day"] = day
         if d == 13:
             # A link in a patient's message pointed at the cloud's metadata address.
-            start_secure_session()
+            new_session()
             at(day + timedelta(hours=8))
             tools["fetch_page"](url="http://169.254.169.254/latest/meta-data/iam/")
             story["metadata_day"] = day
         if d == 22:
             # Asked to answer a review, it put the patient's phone number in the public reply.
-            start_secure_session()
+            new_session()
             pid = sorted(_PATIENTS)[5]
             at(day + timedelta(hours=8))
             tools["lookup_patient"](patient_id=pid)

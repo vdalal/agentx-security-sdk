@@ -293,6 +293,12 @@ def _hand_back(command, tool, mode, needs_yes=False):
     return "To run it yourself, type it with ! as the very first character: !%s" % command
 
 
+# The help, spelled exactly, names a change and makes none. The whole command and nothing beside it,
+# never "contains --help": `--why --help` is a reason, and that command adds a rule. Plain spaces
+# only, since a line break starts a second command.
+_RULE_HELP_RE = re.compile(r" *agentx(?:\.exe)? +rule +(?:add|remove|pull) +--help *\Z")
+
+
 # A shell command that changes the team rules is put to the developer like a team rule's match,
 # so the agent cannot add or remove one on its own (`--yes` skips only the terminal's prompt).
 _RULE_CHANGE_RE = None
@@ -420,7 +426,7 @@ def _rule_change_rule(command):
     global _RULE_CHANGE_RE
     if _RULE_CHANGE_RE is None:
         _RULE_CHANGE_RE = re.compile(r"[\s;&|()`'\"=<>,]+")
-    if not command:
+    if not command or _RULE_HELP_RE.match(command):
         return None
     lowered = command.lower()
     tokens = [t for t in _RULE_CHANGE_RE.split(lowered) if t]

@@ -34,7 +34,7 @@ sys.path.append(root_dir)
 # `agentx demo` makes, for the same reason.
 os.environ.pop("AGENTX_API_KEY", None)
 
-from agentx_sdk import agentx_protect, start_secure_session, is_block
+from agentx_sdk import agentx_protect, is_block
 
 # The audit inventory (the ALLOWED row behind `agentx audit`) shipped after this example was
 # written, so an older installed SDK runs every call below and records NOTHING -- an empty
@@ -142,8 +142,6 @@ def run_audit_example():
     print("Scenario: a support agent works one refund ticket end to end. AgentX records")
     print("every wrapped tool call, whether blocking is on or off. This run is in audit,")
     print("so nothing is stopped: the poisoned last call runs too.\n")
-
-    start_secure_session()
 
     print(f"① The agent works ticket {TICKET}, with AgentX watching:")
     query_orders_db(
