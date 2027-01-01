@@ -183,10 +183,10 @@ def _say_once_if_only_a_parent_names_the_gateway(resolved):
     🔴 THE DISAGREEMENT IS DELIBERATE; THE SILENCE WAS NOT. Where our data is SENT is read
     from the working directory's `.env` only, because a library runs inside somebody else's
     process and a stale file one level up must not be able to retarget an agent's query, its
-    reasoning and its key. `agentx status` keeps the wider lookup, because it is a command a
-    human typed in that tree. The cost is one layout: with the file one directory up, the
-    command reports healthy against the gateway it names while every protected call goes
-    somewhere else, and until this line neither side said so.
+    reasoning and its key. The `agentx` commands stop in that layout when they have a key to
+    send (`cli._only_parent_names`). With none, `agentx status` still reports on the gateway
+    the file one directory up names, while every protected call goes somewhere else, and
+    until this line neither side said so.
 
     ONCE PER PROCESS, and on STDERR. This resolves on every call, so a per-call notice would
     bury the run; and stdout belongs to the command, which is the rule a notice printed into
@@ -1154,6 +1154,10 @@ class AgentXClient:
             if not api_key:
                 return
             plane = (pulse._env("CONTROL_PLANE_URL") or "").strip().rstrip("/")
+            # `pulse._env` reads up the tree, for opt-outs. The key is sent here, so an address only a
+            # parent folder's .env names is not used (envfile's note on the two overlays).
+            if plane and envfile.only_a_parent_sets("CONTROL_PLANE_URL"):
+                return
             if not plane and mode == "cloud":
                 plane = "https://www.agentx-core.com"   # canonical www host (apex 307s)
             if not plane:

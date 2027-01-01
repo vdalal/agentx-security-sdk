@@ -1232,6 +1232,7 @@ with no --to it prints them, for an agent's system prompt.
                    Bash or PowerShell command in Claude Code or Codex.
                    Otherwise a tool's exact name: an SDK agent's
                    function (run_shell) or an MCP tool. Repeat for more.
+                   One such tool and no PHRASE: every call to it.
   --only-in ENV    Check it only in this environment (prod), worked out
                    from what the call targets with the map agentx env
                    writes. A call whose environment is not known is
@@ -1276,13 +1277,18 @@ with no --to it prints them, for an agent's system prompt.
                    In Codex, which cannot ask, stop the call instead of
                    warning.
   --yes            Write without asking you to confirm (for a script you
-                   run yourself).
+                   run yourself). Never a PHRASE by itself; to look for
+                   it, write more: "apply --yes".
+
+A PHRASE that starts with two dashes goes last, after two dashes by
+themselves, as in the last example.
 
 Examples:
   agentx rule add "run_suites.py" --why "the suites run once, at the end, with my go-ahead"
   agentx rule add --tool run_sql "DELETE FROM events" --why "events are kept for audits" --instead "run the archive job archive_old_events"
   agentx rule add --tool provision_instances --argument count --hold-at prod=25 --hold-at dev=500 --why "more than a handful of VMs needs a second look"
   agentx rule add --tool send_invite --at-most 20 --per 1h --by account --why "our pace for each account"
+  agentx rule add rm --why "review a recursive delete first" -- "--recursive"
 """
 
 
@@ -2574,6 +2580,15 @@ def _say_dotenv_key(rules):
          "the agent runs, its calls never reach your gateway, so no rule or limit there sees them.")
 
 
+def _say_saved_key_reaches(rules, gateway_url):
+    """What `list` and `push` add when this command's key is the one `agentx run` saved, which neither an agent
+    started another way nor the hook reads."""
+    if any(r.get("active", True) for r in rules):
+        from .key_step import saved_key_reaches_line
+        print()
+        _say(saved_key_reaches_line(gateway_url, rules=True))
+
+
 def only_shows_help(args):
     """Whether `agentx rule <args>` only prints the usage and calls nothing. The one test: the CLI asks
     it before deciding whether a key may be sent."""
@@ -2584,18 +2599,25 @@ def only_shows_help(args):
 
 
 def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=None,
-         key_from_dotenv=False):
+         key_from_dotenv=False, key_is_saved=False):
     """`agentx rule add | list | remove | push | pull | export`. Returns an exit code. The gateway
     address and keys are the CLI's (`agentx` resolves them); without a key, nothing here calls a
-    gateway. `key_from_dotenv`: the key came from `.env`, not the environment (`_say_dotenv_key`)."""
+    gateway. `key_from_dotenv`: the key came from `.env`, not the environment (`_say_dotenv_key`).
+    `key_is_saved`: it is the one `agentx run` saved, which the hook never reads (`_say_saved_key_reaches`)."""
+    hook_key = "" if key_is_saved else api_key        # what this screen may say about this machine's hook
     _start_command()
     args = list(args or [])
     if only_shows_help(args):
         # Before anything is read.
         print(_USAGE)
         return 0 if args else 1
+    # `--yes` is the answer wherever it is, after a `--` too. The hook, our setup text and habit all put it on
+    # the end; read as a word there, it saved a rule that held nothing (review, two routes).
     assume_yes = "--yes" in args
     args = [a for a in args if a != "--yes"]
+    if not args:
+        print(_USAGE)
+        return 1
     sub, args = args[0], args[1:]
     if sub not in ("add", "list", "remove", "push", "pull", "export"):
         print(_USAGE)
@@ -2612,6 +2634,8 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             code = _push(gateway_url, api_key, admin_key, admin_refusal)
             if code == 0 and key_from_dotenv:
                 _say_dotenv_key(read_team_rules())
+            if code == 0 and key_is_saved:
+                _say_saved_key_reaches(read_team_rules(), gateway_url)
             return code
         if sub == "pull":
             if args:
@@ -2658,18 +2682,18 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                     # the admin key here, this machine's base is not the hook's (scoped review).
                     if how == "removed":
                         now = "removed there" + (
-                            ", so this machine's hook no longer checks it" if api_key else "")
+                            ", so this machine's hook no longer checks it" if hook_key else "")
                     else:
                         now = "changed there: %s %s%s" % (
                             "it " + does(g) if g.get("active", True)
                             else "switched off; it " + does(g, past=True), _describe(g),
-                            "; this machine's hook checks that" if api_key else "")
+                            "; this machine's hook checks that" if hook_key else "")
                     _print_wrapped("on your gateway: %s. To take it into this file: agentx "
                                    "rule pull" % now)
             if theirs:
                 print()
                 _say("From your gateway at %s, not in this file. %s To bring them into this "
-                     "file: agentx rule pull" % (gateway_url, _pulled_here(gateway_url, api_key)))
+                     "file: agentx rule pull" % (gateway_url, _pulled_here(gateway_url, hook_key)))
                 # This machine's hook logs its uses of these in the same file as the file's.
                 for r in theirs:
                     _print_rule(r, view)
@@ -2678,6 +2702,8 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                 _gateway_line(gateway_url, read_key, rules, key_name, view=view)
                 if key_from_dotenv:
                     _say_dotenv_key(rules + theirs)
+                if key_is_saved:
+                    _say_saved_key_reaches(rules + theirs, gateway_url)
             return 0
         if sub == "remove":
             if len(args) != 1:
@@ -2708,6 +2734,10 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
         phrases, tools, why, said, stop = [], [], None, None, False
         argument, hold_ats, money, only_in, instead = None, [], {}, [], None
         count = {}
+        if "--" in args:                            # everything after it is words (`--yes` is already out)
+            phrases = args[args.index("--") + 1:]
+            args = args[:args.index("--")]
+        after_dashes, phrases = phrases, []
         i = 0
         while i < len(args):
             a = args[i]
@@ -2740,12 +2770,20 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
                 continue
             if a == "--stop-where-cannot-ask":
                 stop = True
-            elif a.startswith("--") or a == "-h":
+            elif a in ("-h", "--help"):
                 print(_USAGE)
+                return 1
+            elif a.startswith("--"):
+                # Not echoed: no quoting is safe in both shells.
+                print("agentx rule add has no option with that name. To look for words that start with two")
+                print("dashes, put them last, after two dashes by themselves, for example:")
+                print("  agentx rule add rm --why \"review a recursive delete first\" -- \"--recursive\"")
+                print("The options: agentx rule --help")
                 return 1
             else:
                 phrases.append(a)
             i += 1
+        phrases += after_dashes
         bad = [e for e in only_in if not ENV_RE.match(e)]
         if bad:
             print("--only-in %s: name the environment in lower case, such as --only-in prod"
@@ -2770,10 +2808,15 @@ def main(args, gateway_url=None, api_key=None, admin_key=None, admin_refusal=Non
             return _add_number_rule(tools, phrases, argument, hold_ats, why, said, stop,
                                     assume_yes, gateway_url, read_key, money=money,
                                     only_in=only_in, instead=instead)
+        if not phrases and len(set(tools)) == 1 and tools[0] not in (SHELL,) + SHELL_TOOLS:
+            # One tool and no words: every call to it, stored as `agentx review` stores it (`every_call`).
+            phrases = [tools[0]]
         if not phrases or not why:
             # Say what is missing; the whole help hid it (copy pass).
             print("A team rule needs the words to look for and a reason, for example:")
             print("  agentx rule add \"run_suites.py\" --why \"the suites run once, at the end\"")
+            print("For every call to one tool, name the tool and leave the words out:")
+            print("  agentx rule add --tool refund_customer --why \"a person checks every refund\"")
             return 1
         tools = list(dict.fromkeys(tools))          # `--tool shell` twice is one tool
         preview = {"tools": tools or [SHELL], "match": phrases}

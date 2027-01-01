@@ -412,7 +412,7 @@ def _shown_policy(name):
         return name
 
 
-def _render_offline_dashboard(gateway_url, mode="local"):
+def _render_offline_dashboard(gateway_url, mode="local", no_answer=None):
     """No gateway reachable. For a keyless/local user that is the normal free state, so
     lead with THIS machine's LOCAL flight-recorder (the value they have accrued) and
     frame the gateway as an optional upgrade, no error. For a linked/cloud user a missing
@@ -480,7 +480,14 @@ def _render_offline_dashboard(gateway_url, mode="local"):
     _inventory_calls = census.get("inventory") or 0
     _seen_your_own = (_inventory_calls - (census.get("inventory_from_demo") or 0)) > 0
 
-    if local:
+    if local and no_answer:
+        # A key is in use, so none of the no-key screen's words hold: this process cannot know what an agent
+        # with that key does while its gateway is away (AGENTX_FAIL_MODE is the agent's), so it does not say.
+        print("\n🛡️  AGENTX LOCAL STATUS")
+        print("=" * 75)
+        _print_wrapped("⚠️  Your gateway at %s %s, so this is only what this machine recorded."
+                       % (gateway_url, no_answer))
+    elif local:
         # The header carried the same vocabulary the body below it just lost -- "keyless
         # in-process shield" -- which is how a rename lands on some of a screen and not the
         # rest. Cut here too, in the same pass, so the screen has one voice.
@@ -1084,9 +1091,16 @@ def execute_status_inspection(gateway_url, api_key, mode="local"):
     # "unreachable" would flip a slow-but-live gateway into the hard error path (exit 1)
     # that used to require an actual ConnectionError -- give cloud the same 2.0s budget the
     # real calls below already use, so this precheck can only fail faster, never stricter.
-    precheck_timeout = 0.4 if mode == "local" else 2.0
+    # With a key, local mode expects a gateway as well, and the no-key screen ("no gateway or key needed")
+    # read as "your key does not work": the same wait, and a header that says which gateway did not answer.
+    keyed_local = mode == "local" and api_key not in ("", None, "agentx_sk_local_sandbox")
+    precheck_timeout = 0.4 if mode == "local" and not keyed_local else 2.0
     if not _gateway_reachable(gateway_url=gateway_url, timeout=precheck_timeout):
-        _render_offline_dashboard(gateway_url, mode)
+        # Nothing was sent to an address that cannot be one: "did not answer" sent the person to check a healthy gateway.
+        from .client import _unusable_gateway_url
+        bad = _unusable_gateway_url(gateway_url)
+        why = "cannot be used (%s)" % bad if bad else "did not answer"
+        _render_offline_dashboard(gateway_url, mode, why if keyed_local else None)
         sys.exit(0 if mode == "local" else 1)
     # A key on a hosted gateway shared with others: asked FIRST, so a tenant never knocks on the
     # owner's routes (each knock is a 401 line in the hosted box's log). A gateway without
@@ -1098,8 +1112,8 @@ def execute_status_inspection(gateway_url, api_key, mode="local"):
     try:
         telemetry_res = requests.get(f"{gateway_url}/v1/telemetry", headers=headers, timeout=2.0)
         policy_res = requests.get(f"{gateway_url}/v1/debug/policies", headers=headers, timeout=2.0)
-    except requests.exceptions.ConnectionError:
-        _render_offline_dashboard(gateway_url, mode)
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+        _render_offline_dashboard(gateway_url, mode, "did not answer" if keyed_local else None)
         # A keyless/local user has no gateway BY DESIGN: the in-process shield is the free
         # tier, so a missing gateway is the normal state, not a failure -> exit 0. A
         # linked/cloud user WAS expecting a gateway, so an unreachable one is a real
@@ -1114,7 +1128,9 @@ def execute_status_inspection(gateway_url, api_key, mode="local"):
         # THIS shell", not a fault. Only a linked/cloud user, who explicitly configured a
         # gateway, should see this as a real error.
         if mode == "local":
-            _render_offline_dashboard(gateway_url, mode)
+            _render_offline_dashboard(gateway_url, mode, "did not give its status to this key (%s)" % (
+                telemetry_res.status_code if telemetry_res.status_code != 200 else policy_res.status_code)
+                if keyed_local else None)
             sys.exit(0)
         print("❌ Error: Reasoning Engine contract validation failed.")
         print(f"   -> /v1/telemetry status: {telemetry_res.status_code}")
@@ -9212,7 +9228,7 @@ def _gateway_reachable(timeout=0.4, gateway_url=None):
     environment — a caller that already resolved its own URL (`execute_status_
     inspection`) must probe THAT one, not risk silently disagreeing with it."""
     if gateway_url is None:
-        env = load_env_file()
+        env = _command_env()
         # One statement of the precedence, shared with the SDK runtime. The overlay is
         # passed rather than resolved inside, so this keeps the CLI's ../.env fallback
         # (a human ran this command in that tree) and keeps `load_env_file` patchable.
@@ -9261,7 +9277,7 @@ def _is_keyless_context():
     """
     if _KEYLESS_CONTEXT_CACHE:
         return _KEYLESS_CONTEXT_CACHE[0]
-    env = load_env_file()
+    env = _command_env()              # the saved key counts: a gateway may have decided its agents' calls (`_share_how`)
     if resolve_api_key(env):
         result = False
     else:
@@ -10723,7 +10739,7 @@ def _has_gateway_key():
     """Whether `agentx rule push` would have a key to send with: the agent key or the admin key,
     from this shell or the project's `.env`. Not `_is_keyless_context`, which also turns on a
     local gateway answering, key or no key."""
-    env = load_env_file()
+    env = _command_env()
     return bool(resolve_api_key(env) or resolve_admin_key(env)[0])
 
 
@@ -11076,10 +11092,11 @@ def _gateway_destinations():
 
     The answer arrives over the network, so every host is read again with `db.clean_host` and
     one that does not read back as itself is dropped: a gateway can only narrow what is offered."""
-    env = load_env_file()
+    env = _command_env()
     api_key = resolve_api_key(env) or ""
-    if not api_key:
+    if not api_key or _review_leaves_out_the_gateway(env):
         return {}
+    _say_saved_key(env)
     from .db import clean_host
     gateway_url = resolve_env("AGENTX_GATEWAY_URL", DEFAULT_GATEWAY_URL, overlay=env)
     try:
@@ -11243,6 +11260,10 @@ def execute_allowlist(args, gateway_url, api_key, admin_key=None, admin_refusal=
             print("   this AgentX key was issued to approves it at agentx-core.com/app")
             print("   (Held calls, Waiting changes).")
             print("   A newer push replaces it.")
+            if _is_the_saved_key(api_key):
+                from .key_step import saved_key_reaches_line
+                print()
+                team_rules._say(saved_key_reaches_line(gateway_url))
             print("=" * 75)
             sys.exit(0)
         if res.status_code != 200:
@@ -11268,6 +11289,10 @@ def execute_allowlist(args, gateway_url, api_key, admin_key=None, admin_refusal=
         print("   its site list.")
         print(f"   Fingerprint {got.get('fingerprint')}" + (", the same as this file." if same else
               f", but this file's is {local_fp}: run 'agentx allowlist' to compare."))
+        if _is_the_saved_key(api_key):
+            from .key_step import saved_key_reaches_line
+            print()
+            team_rules._say(saved_key_reaches_line(gateway_url))
         print("=" * 75)
         sys.exit(0 if same else 1)
 
@@ -11365,8 +11390,9 @@ def execute_holds(args, gateway_url, api_key, admin_key=None, admin_refusal=None
         print("=" * 75)
         sys.exit(1)
     if not key:
-        print("\n⚠️  No AGENTX_API_KEY, so there is no gateway to ask. Calls are held only at a")
-        print("   gateway; without a key, this machine's SDK stops or allows each call itself.")
+        print("\n⚠️  No AGENTX_API_KEY, so there is no gateway to ask. Without a key, no call is")
+        print("   held for a person. Get a free key, in about a minute:")
+        print("   ▶ agentx key")
         print("=" * 75)
         sys.exit(1)
 
@@ -11468,7 +11494,12 @@ def execute_holds(args, gateway_url, api_key, admin_key=None, admin_refusal=None
     rows = [r for r in (_remote_json(res).get("incidents") or [])
             if isinstance(r, dict) and r.get("status") == "ESCALATED"]
     if not rows:
-        print("\n✅ No calls are waiting for your answer.")
+        # Which key was asked: another terminal's agent can be on a different one, and its held call is not in this
+        # list. With only the admin key, no call is "on" the key asked with, so none is named.
+        from .key_step import key_ending
+        _which = key_ending(api_key)
+        print("\n✅ No calls are waiting %s." % ("for your answer" if not api_key else "on this key" + (
+            " (%s)" % _which[2:] if _which else "")))
         print("=" * 75)
         return
     def _when(v):
@@ -11619,10 +11650,11 @@ def _gateway_tools():
     (`GET /v1/tools`), or {} with no key, no gateway, or any failure. Never raises. Every name is
     read again with the file's own rule, and one that does not read back as itself is dropped: a
     gateway can only narrow what is offered."""
-    env = load_env_file()
+    env = _command_env()
     api_key = resolve_api_key(env) or ""
-    if not api_key:
+    if not api_key or _review_leaves_out_the_gateway(env):
         return {}
+    _say_saved_key(env)
     from .rules import _tool_entry
     gateway_url = resolve_env("AGENTX_GATEWAY_URL", DEFAULT_GATEWAY_URL, overlay=env)
     try:
@@ -11660,7 +11692,7 @@ def _tool_allowlist_review_items():
     # `*` does not cover it, so an item there would end on a command its user does not have.
     if MCP_ENTRY:
         return []
-    has_key = bool(resolve_api_key(load_env_file()))
+    has_key = bool(resolve_api_key(_command_env()))
     from .db import get_proposable_tools, is_demo_agent
     from .rules import read_allowlist_agents, governing_entry, _ALLOWLIST_ANY_AGENT
     try:
@@ -11697,8 +11729,10 @@ def _tool_allowlist_review_items():
 def _tool_list_enforced_clause():
     """When tools just allowed start being enforced. Only a gateway enforces a tool list, and a
     keyless developer with a list of their own can still add to it in review."""
-    if resolve_api_key(load_env_file()):
-        return "your gateway enforces them after 'agentx allowlist push'"
+    key = resolve_api_key(_command_env())
+    if key:
+        return "your gateway enforces them after 'agentx allowlist push'" + (
+            ", for an agent you start with 'agentx run'" if _is_the_saved_key(key) else "")
     return "no gateway enforces them until you set AGENTX_API_KEY and run 'agentx allowlist push'"
 
 
@@ -12726,7 +12760,7 @@ def _undo_allowlists():
             print("   – kept")
     print("\n✓ %s." % (("%s no longer limited" % _plural(removed, "agent")) if removed
                        else "Nothing changed"))
-    if removed and resolve_api_key(load_env_file()):
+    if removed and resolve_api_key(_command_env()):
         # A gateway enforces the copy a person sent it, not this file. Keyless, there is no
         # gateway copy; on the MCP door there is no push command to name. "If": a gateway beside
         # the project reads this file itself, and one never sent a list has no copy.
@@ -13068,7 +13102,14 @@ def execute_review(args=None):
                     if words is None:
                         print("   – skipped")
                         continue
-                    _env = load_env_file()
+                    _env = _command_env()
+                    _parent_named = (_only_parent_names(("AGENTX_GATEWAY_URL",), _env)
+                                     if resolve_api_key(_env) else [])
+                    if _parent_named:
+                        # Adding one first reads the gateway's copy with the key.
+                        _say_parent_address_skipped("The team rule was not added", _parent_named)
+                        continue
+                    _say_saved_key(_env)
                     try:
                         add_tool_rule(tool, words,
                                       resolve_env("AGENTX_GATEWAY_URL", DEFAULT_GATEWAY_URL,
@@ -15473,27 +15514,113 @@ def _print_cli_usage(advanced=False):
     print("=" * 75)
 
 
-def _only_parent_names_gateway(tree, here):
-    """Whether AGENTX_GATEWAY_URL is named (not blank) only by a parent folder's .env: not by the shell,
-    not by ./.env. `tree` is load_env_file()'s dict (./.env, else ../.env), `here` ./.env alone."""
-    def named(d):
-        return bool(str((d or {}).get("AGENTX_GATEWAY_URL") or "").strip())
-    return (not (os.environ.get("AGENTX_GATEWAY_URL") or "").strip() and not named(here)
-            and named(tree))
+# The two addresses a command can send the key to, as a person would call them.
+_KEY_ADDRESSES = {"AGENTX_GATEWAY_URL": "gateway address",
+                  "CONTROL_PLANE_URL": "control plane address (the server agentx pull, push and sync talk to)"}
+
+# `agentx review` leaves out two reads for one reason and says so once a run; cleared in main().
+_REVIEW_SKIP_SAID = []
 
 
-def _say_rule_parent_gateway_skipped():
-    """Why `agentx rule` stopped: a parent folder's .env names the gateway. Names the folder, never the
-    value: a gateway address can carry credentials (client.py's notice, same reason). stderr, so
-    `rule export --to -` stays clean."""
+def _command_env():
+    """The project's `.env`, with the key `agentx run` saved when no other is set (key_step.with_saved_key). What
+    every command here reads its key and gateway address from, except `pull`, `push` and `sync`, which talk to
+    another server."""
+    from .key_step import with_saved_key
+    return with_saved_key(load_env_file())
+
+
+_SAVED_KEY_SAID = []
+
+
+def _is_the_saved_key(key):
+    """Whether `key` is this command's only because `agentx run` saved it: an agent started another way has none."""
+    from .key_step import SavedKeyEnv
+    env = _command_env()
+    return isinstance(env, SavedKeyEnv) and env["AGENTX_API_KEY"] == key
+
+
+def _say_saved_key(env):
+    """One line, once, when the key this command sends is the saved one. stderr, so a document on stdout stays
+    clean."""
+    from .key_step import SavedKeyEnv, using_saved_key_command_line
+    if isinstance(env, SavedKeyEnv) and not _SAVED_KEY_SAID:
+        _SAVED_KEY_SAID.append(True)
+        print(using_saved_key_command_line(resolve_api_key(env), env.instead_of_env), file=sys.stderr)
+
+
+def _only_parent_names(names, tree):
+    """Which of `names` (keys of _KEY_ADDRESSES) are set, and not blank, only by a parent folder's .env: not
+    by the shell, not by ./.env. `tree` is load_env_file()'s dict (./.env, else ../.env). None with the saved key:
+    its address is the one saved beside it, never a .env's."""
+    from .key_step import SavedKeyEnv
+    if isinstance(tree, SavedKeyEnv):
+        return []
+    here = load_env_file(include_parent=False)
+
+    def named(d, name):
+        return bool(str((d or {}).get(name) or "").strip())
+    return [n for n in names
+            if not (os.environ.get(n) or "").strip() and not named(here, n) and named(tree, n)]
+
+
+def _addresses_the_key_goes_to(command, args):
+    """The settings holding the addresses `agentx <command> <args>` sends the key to, or () when it sends it
+    nowhere (a local form, or help). `agentx review` is not here: it runs, and asks at each of its own reads."""
+    gateway, plane = ("AGENTX_GATEWAY_URL",), ("CONTROL_PLANE_URL",)
+    sub = args[0].lower() if args else ""
+    if command == "pull":
+        return plane
+    if command in ("push", "sync"):
+        return gateway + plane
+    if command in ("status", "inspect"):
+        return gateway
+    if command == "allowlist":
+        return gateway if sub in ("", "status", "push") else ()
+    if command == "holds":
+        return gateway if sub in ("", "list") + tuple(_HOLD_VERDICTS) else ()
+    if command == "record":
+        return (gateway if sub in ("save-fingerprint", "check") and ("--gateway" in args or "agentx" in args)
+                else ())
+    if command == "digest":
+        return gateway if "--gateway" in args and not {"-h", "--help", "help"} & set(args) else ()
+    if command == "evidence":
+        return gateway if "--gateway" in args else ()
+    if command == "rule":
+        from .team_rules import only_shows_help
+        return () if only_shows_help(args) else gateway
+    return ()
+
+
+def _say_parent_address_skipped(what_happened, names):
+    """Why something was not done: only a parent folder's .env names the address the key would go to. Names
+    the folder, never the value: an address can carry credentials (client.py's notice, same reason). stderr,
+    so a document on stdout stays clean."""
     from . import envfile
     skipped = envfile.parent_env_dir()
     where = "the .env in %s" % skipped if skipped else "a .env one folder up"
-    print(_wrap("agentx rule did not run: your gateway address comes from %s, and agentx rule does not send "
-                "your key to an address from a .env in another folder. To use that gateway, set it in your "
-                "shell (PowerShell: $env:AGENTX_GATEWAY_URL=\"<address>\"; bash: export "
-                "AGENTX_GATEWAY_URL=<address>), or copy that whole .env into this folder: with a .env here, the "
-                "one above is not read at all." % where, "⚠️  "), file=sys.stderr)
+    several = len(names) > 1
+    print(_wrap("%s: your %s %s from %s, and agentx does not send your key to an address from a .env in "
+                "another folder. To use %s, copy that whole .env into this folder (with a .env here, the one "
+                "above is not read at all), or set %s in your shell:"
+                % (what_happened, " and ".join(_KEY_ADDRESSES[n] for n in names),
+                   "come" if several else "comes", where,
+                   "those addresses" if several else "that address", "them" if several else "it"),
+                "⚠️  "), file=sys.stderr)
+    # Each command on a line of its own, never wrapped: broken after `export`, a paste into bash printed every
+    # exported variable, the key among them, and set nothing.
+    for shell, line in (("PowerShell", '$env:%s="<address>"'), ("bash", 'export %s="<address>"')):
+        for n in names:
+            print("    %-11s %s" % (shell + ":", line % n), file=sys.stderr)
+
+
+def _review_leaves_out_the_gateway(env):
+    """True when `agentx review` must not read the gateway: only a parent folder's .env names it."""
+    skipped = _only_parent_names(("AGENTX_GATEWAY_URL",), env)
+    if skipped and not _REVIEW_SKIP_SAID:
+        _REVIEW_SKIP_SAID.append(True)
+        _say_parent_address_skipped("This review leaves out the tools and sites your gateway recorded", skipped)
+    return bool(skipped)
 
 
 def main():
@@ -15518,6 +15645,7 @@ def main():
     # point keeps the production meaning — "one CLI action" — without making a test's answer
     # depend on which test ran before it.
     _KEYLESS_CONTEXT_CACHE.clear()
+    _REVIEW_SKIP_SAID.clear()
     # Buffering symmetry: the safety banners (the audit-mode banner, the degraded/fail-open
     # banners, ...) go straight to stderr, which flushes per line, but stdout is block-buffered whenever this
     # process isn't attached to a live terminal -- piped, redirected to a file, `tee`'d, or
@@ -15633,6 +15761,12 @@ def main():
                         "start with it. This command reads it as %s." % (named[:40], mode),
                         "⚠️  "), file=_chrome)
 
+    # `pull`, `push` and `sync` send the key to the control plane, whose address a project's .env can name, so the
+    # saved key is not for them; nor for cloud mode, where the operator sets the key.
+    if mode == "local" and (sys.argv[1:2] or ["status"])[0].lower() not in ("pull", "push", "sync"):
+        from .key_step import with_saved_key
+        env = with_saved_key(env)
+
     api_key = resolve_api_key(env)
     # Shared with the SDK runtime and with `_gateway_reachable` above; see resolve_env.
     # Only this one line is ported: the neighbours resolve different variables and are
@@ -15671,6 +15805,17 @@ def main():
 
     args = sys.argv[1:]
     command = args[0].lower() if args else "status"
+
+    # Only a parent folder's .env names an address this command sends the key to: the key goes neither
+    # there nor to the default address (often another program on this machine). Stop and say how to choose.
+    # With no key, nothing secret is sent, so nothing changes.
+    if resolve_api_key(env):
+        _parent_named = _only_parent_names(_addresses_the_key_goes_to(command, args[1:]), env)
+        if _parent_named:
+            _say_parent_address_skipped("agentx %s did not run" % command, _parent_named)
+            sys.exit(1)
+        if _addresses_the_key_goes_to(command, args[1:]):
+            _say_saved_key(env)
 
     if command == "pull":
         execute_policy_pull(control_plane_url, api_key)
@@ -15785,19 +15930,17 @@ def main():
         execute_holds(args[1:], gateway_url, resolve_api_key(env) or "",
                       *resolve_admin_key(env))
     elif command == "rule":
-        from .team_rules import main as _rule_main, only_shows_help as _rule_help_only
+        from .team_rules import main as _rule_main
         _rule_key = resolve_api_key(env)
         # The address the key is sent to: this shell or ./.env only, as the SDK reads a destination,
-        # never a parent folder's .env. The key is found as before.
-        _here = load_env_file(include_parent=False)
+        # never a parent folder's .env. The key is found as before. The saved key keeps its own address.
+        from .key_step import SavedKeyEnv
+        _saved = isinstance(env, SavedKeyEnv)
+        _here = env if _saved else load_env_file(include_parent=False)
         _rule_gateway = resolve_env("AGENTX_GATEWAY_URL", DEFAULT_GATEWAY_URL, overlay=_here)
-        # Only a parent folder's .env names the address: the key goes neither there nor to the
-        # default address (often another program on this machine). Stop and say how to choose.
-        if _rule_key and not _rule_help_only(args[1:]) and _only_parent_names_gateway(env, _here):
-            _say_rule_parent_gateway_skipped()
-            sys.exit(1)
         sys.exit(_rule_main(args[1:], _rule_gateway, _rule_key or "", *resolve_admin_key(env),
-                            key_from_dotenv=bool(_rule_key) and not resolve_api_key()))
+                            key_from_dotenv=bool(_rule_key) and not resolve_api_key() and not _saved,
+                            key_is_saved=_saved))
     elif command == "env":
         from .environments import main as _env_main
         sys.exit(_env_main(args[1:]))

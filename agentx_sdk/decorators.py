@@ -2233,6 +2233,7 @@ _session_stats = {
     "consecutive_strikes": {},         # <-- Repeated failures per (trace_id, tool): _adopt_strike_trace
     "circuit_breakers_tripped": 0,     # <-- Stable initialization key preserved
     "human_escalations": 0,            # <-- SURGICAL REFACTOR: Local tracker variable added
+    "held_approved": 0,                # Calls held, then approved: let run, and they write an ordinary row
     "unrecorded": 0,                   # rows the ledger could not write this session (db._note_lost)
     "held_not_approved": 0,            # <-- Calls held for a person and not approved (HELD rows); counted by _record_not_run
     "refused_no_verdict": 0,           # <-- Calls not run because no verdict could be had (REFUSED rows); counted by _record_not_run
@@ -3659,6 +3660,11 @@ def _print_agentx_summary():
     # Conditional, like the audit-catch line: calls that ended WITHOUT RUNNING and were not
     # intercepts, so without these a run whose only stops were holds or outages read as one
     # with none. The TS SDK's words (wrap.ts).
+    # And the ones that DID run, or a run whose one refund was held and approved ends without saying
+    # so. Not "by a person": a key can be let answer its own holds.
+    if _session_stats.get("held_approved", 0) > 0:
+        print(f" ✅ Held, Then Approved:   {_session_stats['held_approved']:<3} |  "
+              f"held for a person, then let run")       # it may still have failed on its own
     if _session_stats.get("held_not_approved", 0) > 0:
         print(f" ✋ Held, Not Approved:    {_session_stats['held_not_approved']:<3} |  "
               f"held for a person; did not run")
@@ -4128,6 +4134,10 @@ def _print_agentx_summary():
             # policy catches): the walk of this branch printed both lines over a denied hold.
             print(" 💡 Not every call ran this session. See which, and why:")
             print("    ▶ agentx audit --calls")
+        elif 0 < _session_stats.get("held_approved", 0) == _session_stats["human_escalations"]:
+            # Every held call was approved, and nothing else is left for this arm to be about.
+            print(" 💡 Nothing was blocked this session: every call that was held was approved.")
+            print("    See what your agent did:  agentx audit")
         else:
             print(" 💡 Nothing was blocked this session, and not every call went straight")
             print("    through. See what your agent did:  agentx audit")
@@ -12642,6 +12652,7 @@ def agentx_protect(agent_id: str, extract_query_func=None, extract_cot_func=None
                             
                             if current_status == "APPROVED":
                                 print("\n✅ [AgentX SDK] The held call was approved.")
+                                _incr("held_approved")
                                 # Human-assisted, not autonomous: mark the trace resolved so
                                 # a later safe call on it is NOT miscounted as self-correction.
                                 _mark_trace("human_resolved_traces", current_trace_id)

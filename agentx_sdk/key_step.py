@@ -15,14 +15,13 @@ test.
 import hashlib
 import json
 import os
-import re
 import secrets
 import sys
 import time
 import urllib.error
 import urllib.request
 
-from .envfile import resolve_api_key
+from .envfile import DEFAULT_GATEWAY_URL, resolve_api_key
 
 # www, never the bare domain: that answers 307 to www, and urllib does not follow a 307 on a POST, so every
 # key step would end at "HTTP 307" (pulse.py says the same of its own address).
@@ -69,9 +68,37 @@ def _posture_set_to(env):
     return value if value in ("audit", "enforce") else "enforce"
 
 
-def using_saved_key_line(env):
-    """The line `agentx run` says when it hands its command the saved key, true to the posture."""
-    return USING_SAVED_KEY_WATCHING if _posture_set_to(env) == "audit" else USING_SAVED_KEY
+def using_saved_key_line(env, key="", instead_of_env=""):
+    """The line `agentx run` says when it hands its command the saved key, true to the posture, and which key.
+    `instead_of_env`: the address it goes to when the project's .env names another. Unsaid, a person whose own gateway
+    is in the .env read that calls are stopped while they went to an address where nothing answered."""
+    line = USING_SAVED_KEY_WATCHING if _posture_set_to(env) == "audit" else USING_SAVED_KEY
+    # What this run does, not where the key ends up: an app that loads its .env with override on takes that address.
+    goes = (" This run gives your app %s, not the gateway in your project's .env. To use another gateway, set "
+            "AGENTX_GATEWAY_URL in this shell." % instead_of_env if instead_of_env else "")
+    return line.replace("credentials.", "credentials%s.%s" % (key_ending(key), goes), 1)
+
+
+# Said when a key is already set, which `agentx run` uses and does not ask about: unsaid, a person with two keys
+# could not tell which one a held call was on, or where to sign in.
+SAVED_KEY_NOT_USED = " The key saved in ~/.agentx/credentials is not used."
+
+
+def _another_key_saved(key, home=None):
+    """Whether the saved key is another one than `key`: the same key copied into the shell or .env is in use."""
+    saved = read_credentials(home)
+    return bool(saved) and saved[0] != (key or "").strip()
+
+
+def key_in_shell_line(key, home=None):
+    return ("agentx run: using the AgentX key set in this shell%s." % key_ending(key)
+            + (SAVED_KEY_NOT_USED if _another_key_saved(key, home) else ""))
+
+
+def key_in_dotenv_line(key, home=None):
+    """"If": only the app's own loader puts it in force (`agentx run` hands a .env's key to nobody)."""
+    return ("agentx run: your project's .env sets an AgentX key%s. Your app uses it if it loads that file."
+            % key_ending(key) + (SAVED_KEY_NOT_USED if _another_key_saved(key, home) else ""))
 
 
 def blank_key_line(env, home=None):
@@ -102,21 +129,28 @@ def unreachable_line(why):
 def approved_by_question(masked):
     """Asked before any key is made. Anyone who saw the pairing code can approve it with their own
     address, and the key would then file this person's calls under theirs: the masked address (the
-    site's `approved_by`, v***@gmail.com) is how the person at the terminal tells. Default no."""
-    return "This link was approved in the browser as %s. Is that you? [y/N] " % masked
+    site's `approved_by`, v***@gmail.com) is how the person at the terminal tells. It asks about the address, not
+    "Is that you?", which read as proving who you are. Default no."""
+    return "This link was approved with the email address %s. Is that your address? [y/N] " % masked
+
+
+# Asked once more after Enter alone, which is no answer: a no throws the approval away, and the person has to
+# do the browser part again. A second Enter is a no.
+APPROVED_BY_AGAIN = "Please type y or n. Is that your address? [y/N] "
 
 
 def not_you_run_line(key_command):
-    """After a no to that question, from `agentx run`: the pairing is dropped and no key is made."""
-    return ("No key was made, so this run goes on without one: someone who saw the code may have "
-            "approved the link. For a new link, run %s, and keep the code it shows to yourself."
-            % key_command)
+    """After anything but a yes to that question, from `agentx run`: the pairing is dropped and no key is made.
+    What they answered comes first: a person who only pressed Enter must not read that a stranger approved it."""
+    return ("You didn't answer yes, so no key was made and this run goes on without one. If it wasn't you who "
+            "approved the link, someone else saw the code. For a new link, run %s, and keep the code it shows to "
+            "yourself." % key_command)
 
 
 def not_you_key_line(key_command):
     """The same from `agentx key`."""
-    return ("No key was made: someone who saw the code may have approved the link. For a new link, "
-            "run %s again, and keep the code it shows to yourself." % key_command)
+    return ("You didn't answer yes, so no key was made. If it wasn't you who approved the link, someone else saw "
+            "the code. For a new link, run %s again, and keep the code it shows to yourself." % key_command)
 
 
 # The site's reply did not say who approved: no key is made (it fails closed).
@@ -166,6 +200,82 @@ def read_credentials(home=None):
             values[name.strip()] = value.strip()
     key = values.get("AGENTX_API_KEY", "").strip()
     return (key, values.get("AGENTX_GATEWAY_URL", "").strip()) if key else None
+
+
+def key_ending(key):
+    """", ending 1a2b": enough to tell two keys apart, as /app does, or "" for one too short to show any of."""
+    key = (key or "").strip()
+    return ", ending %s" % key[-4:] if len(key) >= 16 else ""
+
+
+class SavedKeyEnv(dict):
+    """The project's `.env` with the saved key and its address put in: what an `agentx` command reads when
+    that key is the one it uses. `instead_of_env`: the address the key goes to, when the .env names another gateway
+    (the command says so), else ""."""
+    instead_of_env = ""
+
+
+def _one_name(url):
+    """A gateway address to compare: this machine has two names, and Python and Node each default to another."""
+    return url.lower().replace("://localhost", "://127.0.0.1", 1)
+
+
+def _instead_of_env(saved_address, theirs, environ):
+    """The address the saved key goes to when `theirs`, the project's .env's, is another gateway; else "". The shell's
+    own address is the person's choice, so nothing is said of it."""
+    theirs, used = str(theirs or "").strip().rstrip("/"), saved_address.rstrip("/") or DEFAULT_GATEWAY_URL
+    if theirs and _one_name(theirs) != _one_name(used) and not (environ.get("AGENTX_GATEWAY_URL") or "").strip():
+        return used
+    return ""
+
+
+def goes_to_sentence(address):
+    return " It goes to %s, not to the gateway in your project's .env." % address
+
+
+def with_saved_key(env, home=None, environ=None):
+    """The settings an `agentx` command reads: `env` (the project's `.env`), and the key `agentx run` saved when
+    neither the shell nor `env` sets a key. A command that said "No AGENTX_API_KEY" right after `agentx run` had
+    used one sent the person looking for a key they already had.
+
+    🔴 COMMANDS ONLY. An agent's own process never reads the saved key: a key turns blocking on, so a file in the
+    home folder would change what an agent started without `agentx run` does.
+
+    🔴 THE KEY TRAVELS WITH ITS OWN ADDRESS. The address is the one saved beside it, or the shell's
+    AGENTX_GATEWAY_URL, never one from `env`: anyone can put an address in a project's `.env`, and the next command
+    run there would hand them the key. An admin key anywhere means a gateway of one's own, so nothing is added."""
+    environ = os.environ if environ is None else environ
+
+    def named(name):
+        return bool((environ.get(name) or "").strip() or str(env.get(name) or "").strip())
+    if named("AGENTX_API_KEY") or named("AGENTX_ADMIN_KEY"):
+        return env
+    saved = read_credentials(home)
+    if not saved:
+        return env
+    out = SavedKeyEnv(env)
+    out["AGENTX_API_KEY"], out["AGENTX_GATEWAY_URL"] = saved
+    out.instead_of_env = _instead_of_env(saved[1], env.get("AGENTX_GATEWAY_URL"), environ)
+    return out
+
+
+def using_saved_key_command_line(key, instead_of_env=""):
+    """Said by an `agentx` command that sends the saved key, as `agentx run` says it. `instead_of_env`: the address it
+    goes to when the project's .env names another. Unsaid, `agentx status` reported on a gateway the person had not
+    chosen here, and a push went to it."""
+    return ("Using your AgentX key from ~/.agentx/credentials%s." % key_ending(key)
+            + (goes_to_sentence(instead_of_env) if instead_of_env else ""))
+
+
+def saved_key_reaches_line(gateway_url, rules=False):
+    """Said after rules or a tool list went to a gateway with the saved key: "From now on that gateway holds an agent's
+    call" is true only of an agent that sends its calls there, and only `agentx run` hands one this key. Whether the key
+    is also set where another agent runs is not known here, so it says what that takes, not that it is missing. The
+    address is the one used, which the shell can have named. `rules`: the hook of Claude Code and Codex takes those."""
+    return ("⚠️  This command used your saved key. An agent you start with agentx run uses it too. One you start another "
+            "way reaches that gateway only with AGENTX_API_KEY and AGENTX_GATEWAY_URL=%s set where it runs (the key is in "
+            "~/.agentx/credentials).%s" % (gateway_url, " Claude Code and Codex need both too, to take its rules."
+                                           if rules else ""))
 
 
 def with_key_lines(text, key, gateway_url):
@@ -249,9 +359,29 @@ def _forget_decline(home):
 
 # ---- The step -------------------------------------------------------------------------------------
 
+def _drop_typed_ahead(stdin):
+    """Throw away what was typed at the terminal before a question is asked. The terminal keeps it, and it was
+    then taken as the answer: an Enter left over from pasting the command said no to "Is that you?" minutes later,
+    before the person could answer. Never raises, and never touches a pipe."""
+    try:
+        if not stdin.isatty():
+            return
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(stdin.fileno()))
+            ctypes.windll.kernel32.FlushConsoleInputBuffer(handle)
+        else:
+            import termios
+            termios.tcflush(stdin.fileno(), termios.TCIFLUSH)
+    except Exception:
+        pass  # the question is still asked
+
+
 def terminal_ask(question):
     """A question on the terminal (stderr, so the app's stdout stays its own); None when there is no
-    answer (Ctrl+C, stdin closed)."""
+    answer (Ctrl+C, stdin closed). Only what is typed after it counts."""
+    _drop_typed_ahead(sys.stdin)
     try:
         sys.stderr.write(question)
         sys.stderr.flush()
@@ -349,8 +479,10 @@ def _key_step(env, home, from_run, ask, say, opener, sleep, clock):
             # answer) drops the pairing with nothing minted, so none of the owner's keys for the day is spent.
             by = polled.get("approved_by")
             by = by.strip() if isinstance(by, str) else ""
-            mine = bool(by) and (ask(approved_by_question(by)) or "").strip().lower() in ("y", "yes")
-            if not mine:
+            answer = ask(approved_by_question(by)) if by else None
+            if answer is not None and not answer.strip():
+                answer = ask(APPROVED_BY_AGAIN)
+            if (answer or "").strip().lower() not in ("y", "yes"):
                 try:
                     _post(site, "/api/cli-pair/poll",
                           {"code": started["code"], "secret": secret, "decline": True}, opener)
@@ -379,7 +511,7 @@ def _key_step(env, home, from_run, ask, say, opener, sleep, clock):
         if state == "ready" and isinstance(polled.get("key"), str):
             key, gateway_url = polled["key"], str(polled.get("gateway_url") or "")
             line("ready")
-            while _yes(ask(words.get("save_question") or "Save it for agentx run on this computer? [Y/n] ")):
+            while _yes(ask(words.get("save_question") or "Save it on this computer for AgentX? [Y/n] ")):
                 try:
                     save_credentials(key, gateway_url, home)
                 except OSError as exc:
@@ -408,61 +540,41 @@ def _project_env_has_key():
 
 
 def _project_env_value(wanted):
-    """What the project's .env sets `wanted` to, or None when it is not there or blank, read the way dotenv
-    reads it as far as Node's `projectDotenvValue` does: an `export ` prefix, quotes, a byte-order mark."""
-    # The file's lines in order, as Node's dotenvValue reads them, and where load_env_file looks
-    # (./.env, else ../.env): the last line for the name wins, whatever its spelling. Not through
-    # load_env_file's dict, which keys `export X` and `X` apart and keeps a repeated name's first slot.
-    from .envfile import _PARENT_ENV
-    path = ".env" if os.path.exists(".env") else _PARENT_ENV
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-    except (OSError, UnicodeDecodeError):
-        return None
-    found = None
-    for raw in text.splitlines():
-        line = raw.lstrip("﻿").strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        name, value = line.split("=", 1)
-        name = name.strip()
-        if name.startswith("export ") or name.startswith("export\t"):
-            name = name[len("export"):].strip()
-        if name != wanted:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        else:
-            value = re.sub(r"\s+#.*$", "", value)
-        found = value.strip()
-    return found or None
+    """What the project's .env (./.env, else ../.env) sets `wanted` to, or None when it is not there or blank. The one
+    reader every command uses: with two, `agentx run` saw a key that `agentx holds` did not. The last line wins."""
+    from .envfile import load_env_file
+    return load_env_file().get(wanted) or None
 
 
 def key_for_run(env, interactive, home=None, **step):
     """The variables `agentx run`'s command gets when the environment has no key: the saved key (said,
     with what it changes), else the key step's, when a person is there to say yes. A key in the
     environment or in the project's .env always wins, so one key per customer and a team's key are
-    never overridden."""
-    if resolve_api_key(environ=env):
+    never overridden; which one it is, is said."""
+    say = step.get("say") or _say
+    set_already = resolve_api_key(environ=env)
+    if set_already:
+        say(key_in_shell_line(set_already, home))
         return {}
     # A key in the project's .env (./.env, else ../.env, as the CLI reads it) is the app's own: no
     # question, and no saved key injected over it (load_dotenv never overrides a set variable).
     if _project_env_has_key():
-        if "AGENTX_API_KEY" in env:      # set, and blank: a real one returned above
-            (step.get("say") or _say)(blank_key_line(env, home))
+        # Set, and blank: a real one returned above.
+        say(blank_key_line(env, home) if "AGENTX_API_KEY" in env
+            else key_in_dotenv_line(_project_env_value("AGENTX_API_KEY"), home))
         return {}
 
     def add(key, gateway_url):
         out = {"AGENTX_API_KEY": key}
-        if not (env.get("AGENTX_GATEWAY_URL") or "").strip() and gateway_url:
-            out["AGENTX_GATEWAY_URL"] = gateway_url
+        # Always an address with the key, also when none was saved with it: left out, the agent took the one in the
+        # project's .env, which anyone can write, and sent it the key.
+        if not (env.get("AGENTX_GATEWAY_URL") or "").strip():
+            out["AGENTX_GATEWAY_URL"] = gateway_url or DEFAULT_GATEWAY_URL
         return out
 
     saved = read_credentials(home)
     if saved:
-        (step.get("say") or _say)(using_saved_key_line(env))
+        say(using_saved_key_line(env, saved[0], _instead_of_env(saved[1], _project_env_value("AGENTX_GATEWAY_URL"), env)))
         return add(*saved)
     if not offers_key_step(env, interactive, home):
         return {}
@@ -474,9 +586,10 @@ def main(argv):
     """`agentx key`: the key step on purpose, with no question first."""
     if argv[:1] and argv[0] in ("-h", "--help", "help"):
         print("agentx key\n\nGets a free AgentX key in about a minute: it prints a link, you sign up "
-              "in the browser, and the key comes back to this terminal. It is never shown; saved in "
-              "~/.agentx/credentials (only you can read it), agentx run uses it when neither your "
-              "shell nor your project's .env sets AGENTX_API_KEY.")
+              "in the browser, and the key comes back to this terminal. It is never shown. If you say "
+              "yes, it is saved in ~/.agentx/credentials (only you can read it). agentx run, and the "
+              "commands that ask your gateway, use the saved key when neither your shell nor your "
+              "project's .env sets one.")
         return 0
     if not (sys.stdin.isatty() and sys.stderr.isatty()):
         _say("agentx key: this needs a terminal you can answer in. Run it in one, or set "

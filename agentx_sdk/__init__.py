@@ -1,4 +1,6 @@
-__version__ = "0.6.5"
+__version__ = "0.6.6"
+# 0.6.6: every `agentx` command finds the key `agentx run` saved, and says which key is in use; an Enter
+# pressed before a question no longer answers it; the closing summary says when a held call was approved.
 # 0.6.5: each conversation is checked on its own inside `turn()`; the commands you type wait for a slow
 # gateway; `new_session()` is the new name of `start_secure_session()`; `agentx rule` no longer sends the
 # key to an address from a `.env` one folder up.
@@ -25,7 +27,7 @@ __version__ = "0.6.5"
 # The BUILD stamps the upload day into the package (build_stamp.py), so this in-tree
 # value is never hand-edited and does not move with __version__; it is only the
 # default a source checkout reads, and what the staleness tests read.
-__released__ = "2026-12-21"
+__released__ = "2026-12-31"
 
 # The rule "never ship SDK source under a version that is ALREADY published" still
 # stands; what is gone is the hand-maintained `__published__` constant that used to

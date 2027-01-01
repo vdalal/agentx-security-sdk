@@ -52,11 +52,27 @@ def load_env_file(include_parent=True):
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
-                key, val = line.split("=", 1)
-                env_vars[key.strip()] = val.strip().strip('"').strip("'")
+                key, val = _binding(line)
+                env_vars[key] = val
     except Exception:
         pass
     return env_vars
+
+
+def _binding(line):
+    """(name, value) of one `NAME=value` line, read as a dotenv loader reads it for the app: an `export ` prefix is
+    not part of the name, and a comment is not part of an unquoted value. Kept under the name `export AGENTX_API_KEY`,
+    a project's own key was not seen, and a command sent the saved one instead."""
+    name, value = line.lstrip("\ufeff").split("=", 1)
+    name = re.sub(r"^export\s+", "", name.strip())
+    if value.strip()[:1] not in ("'", '"'):
+        # Before the strip: `K=  # note` is blank, and `K=#abc` is a value to python-dotenv (to Node it is blank).
+        value = re.sub(r"\s+#.*$", "", value)
+    else:
+        value = value.strip()
+        closed = re.match(r"""(["'])(.*?)\1\s*(#.*)?$""", value)
+        value = closed.group(2) if closed else value
+    return name, value.strip().strip('"').strip("'")
 
 
 # THE `.env` OVERLAY, READ ONCE PER PROCESS. `load_env_file()` above opens a file on
